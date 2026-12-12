@@ -34,7 +34,7 @@ type fixture struct {
 const testClientToken = "client"
 const testAccessToken = "access"
 
-func setup(t *testing.T) *fixture {
+func setup(t testing.TB) *fixture {
 	t.Helper()
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	cert := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{"localhost"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature}
@@ -56,7 +56,7 @@ func setup(t *testing.T) *fixture {
 	return serveFixture(t, f, ln)
 }
 
-func setupPlainTCP(t *testing.T) *fixture {
+func setupPlainTCP(t testing.TB) *fixture {
 	t.Helper()
 	s, err := NewServer(ServerConfig{Listen: "127.0.0.1:0", Routes: []Route{{ID: "office", ClientToken: testClientToken, AccessToken: testAccessToken}}})
 	if err != nil {
@@ -69,7 +69,7 @@ func setupPlainTCP(t *testing.T) *fixture {
 	return serveFixture(t, &fixture{s: s, address: ln.Addr().String()}, ln)
 }
 
-func serveFixture(t *testing.T, f *fixture, ln net.Listener) *fixture {
+func serveFixture(t testing.TB, f *fixture, ln net.Listener) *fixture {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -91,12 +91,12 @@ func serveFixture(t *testing.T, f *fixture, ln net.Listener) *fixture {
 	return f
 }
 
-func (f *fixture) startClient(t *testing.T, allowed []string) {
+func (f *fixture) startClient(t testing.TB, allowed []string) {
 	t.Helper()
 	f.startClientWithLimit(t, allowed, 0)
 }
 
-func (f *fixture) startClientWithLimit(t *testing.T, allowed []string, limit int) {
+func (f *fixture) startClientWithLimit(t testing.TB, allowed []string, limit int) {
 	t.Helper()
 	client, err := NewClient(ClientConfig{Server: f.address, Fingerprint: f.fingerprint, ID: "office", Token: testClientToken, Allow: allowed, MaxTunnels: limit})
 	if err != nil {
@@ -118,7 +118,7 @@ func (f *fixture) startClientWithLimit(t *testing.T, allowed []string, limit int
 	f.waitOnline(t, true)
 }
 
-func (f *fixture) waitOnline(t *testing.T, want bool) {
+func (f *fixture) waitOnline(t testing.TB, want bool) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
@@ -134,7 +134,14 @@ func (f *fixture) waitOnline(t *testing.T, want bool) {
 	t.Fatal("client presence did not update")
 }
 
-func (f *fixture) request(t *testing.T, m Message) (net.Conn, Message) {
+func (f *fixture) request(t testing.TB, m Message) (net.Conn, Message) {
+	t.Helper()
+	conn, reply := f.exchange(t, m)
+	t.Cleanup(func() { conn.Close() })
+	return conn, reply
+}
+
+func (f *fixture) exchange(t testing.TB, m Message) (net.Conn, Message) {
 	t.Helper()
 	var conn net.Conn
 	var err error
@@ -146,45 +153,36 @@ func (f *fixture) request(t *testing.T, m Message) (net.Conn, Message) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { conn.Close() })
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 	if err := WriteMessage(conn, m); err != nil {
+		conn.Close()
 		t.Fatal(err)
 	}
 	reply, err := ReadMessage(conn)
 	if err != nil {
+		conn.Close()
 		t.Fatal(err)
 	}
 	return conn, reply
 }
 
-func target(t *testing.T, respondAfterEOF bool) string {
+func target(t testing.TB, respondAfterEOF bool) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var mu sync.Mutex
-	connections := []net.Conn{}
-	t.Cleanup(func() {
-		ln.Close()
-		mu.Lock()
-		defer mu.Unlock()
-		for _, c := range connections {
-			c.Close()
-		}
-	})
+	ctx := t.Context()
+	t.Cleanup(func() { ln.Close() })
 	go func() {
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			mu.Lock()
-			connections = append(connections, conn)
-			mu.Unlock()
 			go func() {
 				defer conn.Close()
+				defer context.AfterFunc(ctx, func() { conn.Close() })()
 				if respondAfterEOF {
 					data, _ := io.ReadAll(conn)
 					_, _ = conn.Write(data)
@@ -204,7 +202,7 @@ func openMessage(address string) Message {
 }
 
 func TestRelayBinaryAndHalfClose(t *testing.T) {
-	for name, start := range map[string]func(*testing.T) *fixture{"tls": setup, "plaintext": setupPlainTCP} {
+	for name, start := range map[string]func(testing.TB) *fixture{"tls": setup, "plaintext": setupPlainTCP} {
 		t.Run(name, func(t *testing.T) { testRelayBinaryAndHalfClose(t, start(t)) })
 	}
 }
@@ -263,7 +261,7 @@ func TestWildcardAllowsMultipleTargets(t *testing.T) {
 }
 
 func TestAuthenticationACLAndOffline(t *testing.T) {
-	for name, start := range map[string]func(*testing.T) *fixture{"tls": setup, "plaintext": setupPlainTCP} {
+	for name, start := range map[string]func(testing.TB) *fixture{"tls": setup, "plaintext": setupPlainTCP} {
 		t.Run(name, func(t *testing.T) { testAuthenticationACLAndOffline(t, start(t)) })
 	}
 }
@@ -582,6 +580,41 @@ func TestLegacyClientNeverReceivesServerPing(t *testing.T) {
 	}
 }
 
+func TestConcurrentRegistrationsReplaceStaleClientOnce(t *testing.T) {
+	f := setupPlainTCP(t)
+	f.s.probeTimeout = 200 * time.Millisecond
+	reg := Message{Kind: "register", ClientID: "office", Token: testClientToken, ServerPing: true}
+	ghost, reply := f.request(t, reg)
+	if reply.Kind != "registered" {
+		t.Fatal(reply.Kind)
+	}
+	f.waitOnline(t, true)
+	reg.ServerPing = false
+	var attempts []net.Conn
+	for range 8 {
+		attempts = append(attempts, sendFixtureMessage(t, f.address, reg))
+	}
+	readFixtureMessage(t, ghost, "ping")
+	successes := 0
+	for _, c := range attempts {
+		m, err := ReadMessage(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.Kind == "registered" {
+			successes++
+		} else if m.Kind != "error" || m.Error != "clientAlreadyOnline" {
+			t.Fatal(m.Kind, m.Error)
+		}
+	}
+	if successes != 1 || f.s.Status().CommittedConnections != 1 {
+		t.Fatalf("got %d successful replacements, status %+v", successes, f.s.Status())
+	}
+	if _, err := ReadMessage(ghost); err == nil {
+		t.Fatal("more than one probe sent to the stale client")
+	}
+}
+
 func TestNewClientWorksWithLegacyServer(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -611,7 +644,7 @@ func TestNewClientWorksWithLegacyServer(t *testing.T) {
 			serverDone <- err
 			return
 		}
-		dialID := randomID()
+		dialID := RandomID()
 		if err := WriteMessage(ctrl, Message{Kind: "dial", ID: dialID, Host: host, Port: uint16(portNum)}); err != nil {
 			serverDone <- err
 			return
@@ -667,26 +700,34 @@ func TestControlWriterPriorityAndExpiry(t *testing.T) {
 	defer b.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	w := newControlWriter(ctx, a, nil)
+	heartbeat := make(chan time.Time, 1)
+	w := newControlWriter(ctx, a, heartbeat, func(error) { cancel() })
 	defer func() { cancel(); _ = a.Close(); w.wait() }()
+	deadline := time.Now().Add(3 * time.Second)
+	_ = b.SetReadDeadline(deadline)
 
 	// Block the first write on net.Pipe so subsequent enqueued frames sit in the queues.
-	firstDone := make(chan error, 1)
-	go func() {
-		firstDone <- w.send(Message{Kind: "dial", ID: "first"}, time.Now().Add(3*time.Second))
-	}()
-	time.Sleep(20 * time.Millisecond)
-
-	// Enqueue an already-short normal dial and a priority pong.
-	expiredErr := w.send(Message{Kind: "dial", ID: "expired"}, time.Now().Add(5*time.Millisecond))
-	if !errors.Is(expiredErr, errControlWriteExpired) {
-		t.Fatalf("expected errControlWriteExpired, got %v", expiredErr)
+	w.normal <- &controlRequest{msg: Message{Kind: "dial", ID: "first"}, deadline: deadline}
+	for len(w.normal) != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("first write did not start")
+		}
+		time.Sleep(time.Millisecond)
 	}
-	normalDone := make(chan error, 1)
-	go func() {
-		normalDone <- w.send(Message{Kind: "dial", ID: "normal"}, time.Now().Add(3*time.Second))
-	}()
-	time.Sleep(20 * time.Millisecond)
+
+	p := pending{agent: &agent{ctx: ctx, writer: w}, deadline: time.Now().Add(5 * time.Millisecond)}
+	if result := p.pair(Message{Kind: "dial", ID: "expired"}); result.error != "targetTimeout" || len(w.normal) != 0 {
+		t.Fatalf("short dial should expire before queueing: %+v", result)
+	}
+	// The first write still blocks. A queued dial must expire independently,
+	// and must be skipped when the pipe starts accepting frames again.
+	start := time.Now()
+	p.deadline = start.Add(80 * time.Millisecond)
+	result := p.pair(Message{Kind: "dial", ID: "queued"})
+	if result.error != "targetTimeout" || time.Since(start) > time.Second || len(w.normal) != 1 {
+		t.Fatalf("queued dial failed to respect its deadline: %+v", result)
+	}
+	w.normal <- &controlRequest{msg: Message{Kind: "dial", ID: "normal"}, deadline: deadline}
 	if !w.enqueuePriority(Message{Kind: "pong", ID: "prio"}, time.Now().Add(3*time.Second)) {
 		t.Fatal("failed to enqueue priority pong")
 	}
@@ -696,9 +737,6 @@ func TestControlWriterPriorityAndExpiry(t *testing.T) {
 	if err != nil || m1.ID != "first" {
 		t.Fatalf("expected first, got %+v, %v", m1, err)
 	}
-	if err := <-firstDone; err != nil {
-		t.Fatal(err)
-	}
 	m2, err := ReadMessage(b)
 	if err != nil || m2.Kind != "pong" || m2.ID != "prio" {
 		t.Fatalf("expected priority pong ahead of normal dial, got %+v, %v", m2, err)
@@ -707,8 +745,9 @@ func TestControlWriterPriorityAndExpiry(t *testing.T) {
 	if err != nil || m3.Kind != "dial" || m3.ID != "normal" {
 		t.Fatalf("expected normal dial, got %+v, %v", m3, err)
 	}
-	if err := <-normalDone; err != nil {
-		t.Fatal(err)
+	heartbeat <- time.Now()
+	if ping, err := ReadMessage(b); err != nil || ping.Kind != "ping" {
+		t.Fatalf("missing heartbeat: %+v %v", ping, err)
 	}
 }
 

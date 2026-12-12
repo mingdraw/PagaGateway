@@ -16,9 +16,9 @@ import (
 const serverDNSTTL = 30 * time.Second
 
 type Client struct {
-	config     ClientConfig
-	tls        *tls.Config
-	acl        *targetACL
+	config ClientConfig
+	tls    *tls.Config
+	*targetACL
 	serverIsIP bool
 
 	dnsMu          sync.Mutex
@@ -31,16 +31,26 @@ type Client struct {
 }
 
 func NewClient(c ClientConfig) (*Client, error) {
-	if err := c.validate(); err != nil {
-		return nil, err
+	serverHost, _, err := net.SplitHostPort(c.Server)
+	if err != nil {
+		return nil, errors.New("server must be host:port")
+	}
+	if !validID(c.ID) {
+		return nil, errors.New("valid id and non-empty allowed_targets are required")
 	}
 	acl, err := compileTargetACL(c.Allow)
 	if err != nil {
 		return nil, err
 	}
-	serverHost, _, err := net.SplitHostPort(c.Server)
-	if err != nil {
-		return nil, errors.New("server must be host:port")
+	c.Allow = nil // Only the immutable index is needed after startup.
+	if c.MaxTunnels == 0 {
+		c.MaxTunnels = 128
+	}
+	if c.MaxTunnels < 1 {
+		return nil, errors.New("max_tunnels must be positive")
+	}
+	if c.Token == "" {
+		return nil, errors.New("token is required")
 	}
 	serverIsIP := net.ParseIP(serverHost) != nil
 	var t *tls.Config
@@ -49,12 +59,15 @@ func NewClient(c ClientConfig) (*Client, error) {
 		if err != nil {
 			return nil, err
 		}
-		if !serverIsIP && t.ServerName == "" {
+		if !serverIsIP {
 			t.ServerName = serverHost
 		}
+		// Only share tickets across this client's connections to the pinned relay.
+		// PinnedTLS verifies the peer certificate on resumed handshakes as well.
+		t.ClientSessionCache = tls.NewLRUClientSessionCache(1)
 	}
 	return &Client{
-		config: c, tls: t, acl: acl, serverIsIP: serverIsIP,
+		config: c, tls: t, targetACL: acl, serverIsIP: serverIsIP,
 		status: ClientStatus{State: ClientConnecting, MaxTunnels: c.MaxTunnels},
 	}, nil
 }
@@ -64,13 +77,10 @@ func (c *Client) dialTCP(ctx context.Context) (net.Conn, error) {
 	if c.serverIsIP {
 		return network.DialContext(ctx, "tcp", c.config.Server)
 	}
-	var cached string
 	c.dnsMu.Lock()
-	if c.cachedServer != "" && time.Since(c.cachedServerAt) < serverDNSTTL {
-		cached = c.cachedServer
-	}
+	cached, at := c.cachedServer, c.cachedServerAt
 	c.dnsMu.Unlock()
-	if cached != "" {
+	if cached != "" && time.Since(at) < serverDNSTTL {
 		conn, err := network.DialContext(ctx, "tcp", cached)
 		if err == nil {
 			return conn, nil
@@ -85,16 +95,12 @@ func (c *Client) dialTCP(ctx context.Context) (net.Conn, error) {
 		}
 	}
 	conn, err := network.DialContext(ctx, "tcp", c.config.Server)
-	if err != nil {
-		return nil, err
-	}
-	if remote := conn.RemoteAddr(); remote != nil {
+	if err == nil {
 		c.dnsMu.Lock()
-		c.cachedServer = remote.String()
-		c.cachedServerAt = time.Now()
+		c.cachedServer, c.cachedServerAt = conn.RemoteAddr().String(), time.Now()
 		c.dnsMu.Unlock()
 	}
-	return conn, nil
+	return conn, err
 }
 
 func (c *Client) dial(ctx context.Context) (net.Conn, error) {
@@ -103,7 +109,9 @@ func (c *Client) dial(ctx context.Context) (net.Conn, error) {
 		return raw, err
 	}
 	tlsConn := tls.Client(raw, c.tls)
-	if err := tlsConn.HandshakeContext(ctx); err != nil {
+	handshake, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancel()
+	if err := tlsConn.HandshakeContext(handshake); err != nil {
 		_ = raw.Close()
 		return nil, err
 	}
@@ -129,35 +137,38 @@ func (c *Client) Run(ctx context.Context) error {
 			c.setStatus(ClientStatus{State: ClientReconnecting, LastError: err.Error(), LastErrorAt: time.Now().UTC()})
 			log.Printf("Page client retrying in %s: %s", wait.Round(time.Millisecond), err)
 		}
-		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
-			timer.Stop()
-		case <-timer.C:
+			return nil
+		case <-time.After(wait):
 		}
-		if delay < 30*time.Second {
-			delay = min(delay*2, 30*time.Second)
-		}
+		delay = min(delay*2, 30*time.Second)
 	}
 	return nil
 }
 
 func (c *Client) runOnce(parent context.Context) error {
-	ctx, cancel := context.WithCancel(parent)
-	conn, err := c.dial(ctx)
+	conn, err := c.dial(parent)
 	if err != nil {
-		cancel()
-		// tls.Dialer returns the TCP dial error unchanged if it never reached TLS.
 		var opErr *net.OpError
 		if c.tls != nil && !(errors.As(err, &opErr) && opErr.Op == "dial") {
 			return clientConnectionError("TLS 握手失败", err)
 		}
 		return clientConnectionError("连接 Server 失败", err)
 	}
-	var workers sync.WaitGroup
-	defer func() { cancel(); _ = conn.Close(); workers.Wait() }()
+	ctx, cancel := context.WithCancelCause(parent)
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stop()
+	var workers sync.WaitGroup
+	var writer *controlWriter
+	defer func() {
+		stop()
+		cancel(nil)
+		_ = conn.Close()
+		if writer != nil {
+			writer.wait()
+		}
+		workers.Wait()
+	}()
 	_ = conn.SetDeadline(time.Now().Add(handshakeTimeout))
 	registration := Message{
 		Kind: "register", ClientID: c.config.ID, Token: c.config.Token,
@@ -186,78 +197,36 @@ func (c *Client) runOnce(parent context.Context) error {
 	_ = conn.SetWriteDeadline(time.Time{})
 	c.setStatus(ClientStatus{State: ClientConnected})
 	log.Print("Page client registered")
-	controlWriteErr := make(chan error, 1)
-	recordWriteErr := func(failure string, err error) {
-		select {
-		case controlWriteErr <- clientConnectionError(failure, err):
-		default:
-		}
-		cancel()
-		_ = conn.Close()
-	}
-	writer := newControlWriter(ctx, conn, func(err error) {
-		recordWriteErr("控制连接写入失败", err)
+	writer = newControlWriter(ctx, conn, time.Tick(10*time.Second), func(err error) {
+		cancel(clientConnectionError("控制连接写入失败", err))
 	})
-	var heartbeatWG sync.WaitGroup
-	defer func() {
-		cancel()
-		_ = conn.Close()
-		heartbeatWG.Wait()
-		writer.wait()
-	}()
 	var feedback func(id, code string)
 	if m.DialFeedback {
 		feedback = func(id, code string) {
 			if !writer.enqueuePriority(Message{Kind: "dialFailed", ID: id, Error: code}, time.Now().Add(handshakeTimeout)) {
-				if ctx.Err() == nil {
-					recordWriteErr("报告工作连接失败时控制连接中断", errControlWriteExpired)
-				}
+				cancel(errors.New("报告工作连接失败时控制连接中断"))
 			}
 		}
 	}
-	heartbeatWG.Add(1)
-	go func() {
-		defer heartbeatWG.Done()
-		ticker := time.NewTicker(10 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				err := writer.sendPriority(Message{Kind: "ping"}, time.Now().Add(handshakeTimeout))
-				if err != nil && !errors.Is(err, errControlWriteExpired) {
-					recordWriteErr("发送心跳失败", err)
-					return
-				}
-			}
-		}
-	}()
 	slots := make(chan struct{}, c.config.MaxTunnels)
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(35 * time.Second))
 		m, err := ReadMessage(conn)
 		if err != nil {
-			select {
-			case err := <-controlWriteErr:
-				return err
-			default:
-				return clientConnectionError("控制连接中断", err)
+			if cause := context.Cause(ctx); cause != nil {
+				return cause
 			}
+			return clientConnectionError("控制连接中断", err)
 		}
-		switch m.Kind {
-		case "pong":
+		switch {
+		case m.Kind == "pong":
 			continue
-		case "ping":
+		case m.Kind == "ping":
 			if !writer.enqueuePriority(Message{Kind: "pong", ID: m.ID}, time.Now().Add(handshakeTimeout)) {
 				return errors.New("控制连接中断：响应探活失败")
 			}
 			continue
-		case "dial":
-			if len(m.ID) != 64 {
-				return errors.New("控制连接中断：Server 返回了无效的控制消息")
-			}
-		default:
+		case m.Kind != "dial" || len(m.ID) != 64:
 			return errors.New("控制连接中断：Server 返回了无效的控制消息")
 		}
 		select {
@@ -271,10 +240,6 @@ func (c *Client) runOnce(parent context.Context) error {
 			}
 		}
 	}
-}
-
-func (c *Client) allowed(host string, port uint16) bool {
-	return c.acl.allowed(host, port)
 }
 
 func (c *Client) work(ctx context.Context, m Message, feedback func(string, string)) {

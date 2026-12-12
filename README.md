@@ -253,6 +253,8 @@ Windows PowerShell 使用 `.\pagagateway.exe server clients`，参数相同。�
 
 ## 构建、验证与发布
 
+访问规则匹配、建连、回显和连续传输的对照数据及复测命令见[性能实测](docs/performance.md)。
+
 ```sh
 go vet ./...
 go test -race ./...

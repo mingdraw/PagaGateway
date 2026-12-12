@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,14 +17,14 @@ import (
 )
 
 func listBackgroundClients(ctx context.Context, config, statePath string, asJSON bool) error {
-	state, err := clientListServer(ctx, config, statePath)
+	instance, err := resolveBackgroundInstance(ctx, "server", config, statePath)
 	if errors.Is(err, os.ErrNotExist) {
 		return errors.New("Page Server 服务未启动")
 	}
 	if err != nil {
 		return err
 	}
-	reply, err := requestBackground(ctx, state, http.MethodGet, "/clients")
+	reply, err := requestBackground(ctx, instance.state, http.MethodGet, "/clients")
 	if errors.Is(err, errBackgroundNotResponding) {
 		return errors.New("Page Server 服务未启动或无法响应")
 	}
@@ -40,11 +41,6 @@ func listBackgroundClients(ctx context.Context, config, statePath string, asJSON
 		}
 	}
 	return writeClientList(os.Stdout, reply.Clients, asJSON)
-}
-
-func clientListServer(ctx context.Context, config, statePath string) (backgroundState, error) {
-	instance, err := resolveBackgroundInstance(ctx, "server", config, statePath)
-	return instance.state, err
 }
 
 func writeClientList(output io.Writer, clients []gateway.ClientInfo, asJSON bool) error {
@@ -67,20 +63,12 @@ func writeClientList(output io.Writer, clients []gateway.ClientInfo, asJSON bool
 		return err
 	}
 	for _, client := range clients {
-		address := client.Address
-		if address == "" {
-			address = "-"
-		}
 		limit := "-"
 		if client.MaxTunnels > 0 {
 			limit = strconv.Itoa(client.MaxTunnels)
 		}
-		version := client.ClientVersion
-		if version == "" {
-			version = "-"
-		}
-		if _, err := fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%d\t%d\t%s\t%d\t%s\n", client.ID, client.Status, address,
-			clientTime(client.ConnectedAt), clientTime(client.LastHeartbeatAt), client.ActiveTunnels, client.PendingTunnels, limit, client.BusyRejects, version); err != nil {
+		if _, err := fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%d\t%d\t%s\t%d\t%s\n", client.ID, client.Status, cmp.Or(client.Address, "-"),
+			clientTime(client.ConnectedAt), clientTime(client.LastHeartbeatAt), client.ActiveTunnels, client.PendingTunnels, limit, client.BusyRejects, cmp.Or(client.ClientVersion, "-")); err != nil {
 			return err
 		}
 	}

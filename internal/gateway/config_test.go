@@ -36,7 +36,7 @@ func TestDirectTokenConfiguration(t *testing.T) {
 				"listen": "127.0.0.1:7443", "cert_file": "server.crt", "key_file": "server.key",
 				"routes": []map[string]string{{"id": "office", "client_token": clientToken, "access_token": accessToken}},
 			}, &server)
-			if err := server.validate(); err != nil {
+			if _, err := NewServer(server); err != nil {
 				t.Fatal(err)
 			}
 			if server.Routes[0].ClientToken != clientToken || server.Routes[0].AccessToken != accessToken {
@@ -47,7 +47,7 @@ func TestDirectTokenConfiguration(t *testing.T) {
 				"server": "127.0.0.1:7443", "id": "office", "token": clientToken,
 				"allowed_targets": []string{"127.0.0.1:22"},
 			}, &client)
-			if err := client.validate(); err != nil {
+			if _, err := NewClient(client); err != nil {
 				t.Fatal(err)
 			}
 			if client.Token != clientToken {
@@ -60,12 +60,12 @@ func TestDirectTokenConfiguration(t *testing.T) {
 func TestTokenConfigurationRequiresNonemptyDistinctValues(t *testing.T) {
 	for _, tokens := range [][2]string{{"", "access"}, {"client", ""}, {"same", "same"}} {
 		server := ServerConfig{Listen: "127.0.0.1:7443", CertFile: "server.crt", KeyFile: "server.key", Routes: []Route{{ID: "office", ClientToken: tokens[0], AccessToken: tokens[1]}}}
-		if err := server.validate(); err == nil {
+		if _, err := NewServer(server); err == nil {
 			t.Fatal("server accepted missing or identical tokens")
 		}
 	}
 	client := ClientConfig{Server: "127.0.0.1:7443", ID: "office", Allow: []string{"127.0.0.1:22"}}
-	if err := client.validate(); err == nil {
+	if _, err := NewClient(client); err == nil {
 		t.Fatal("client accepted a missing token")
 	}
 }
@@ -87,6 +87,12 @@ func TestAllowedTargetsConfiguration(t *testing.T) {
 		{"invalid address with wildcard", []string{"*", "invalid"}, false},
 		{"zero port", []string{"127.0.0.1:0"}, false},
 		{"leading zero port", []string{"127.0.0.1:022"}, false},
+		{"empty port", []string{"example.com:"}, false},
+		{"empty end", []string{"example.com:1-"}, false},
+		{"signed port", []string{"example.com:+22"}, false},
+		{"leading zero range", []string{"example.com:1-02"}, false},
+		{"overflow", []string{"example.com:65536"}, false},
+		{"empty label", []string{"*.site..internal:22"}, false},
 		{"reversed port range", []string{"127.0.0.1:8080-8000"}, false},
 		{"zero start port range", []string{"127.0.0.1:0-80"}, false},
 		{"invalid cidr prefix", []string{"10.0.0.0/33:22"}, false},
@@ -98,7 +104,7 @@ func TestAllowedTargetsConfiguration(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client := ClientConfig{Server: "127.0.0.1:7443", ID: "office", Token: "client", Allow: tc.allow}
-			if err := client.validate(); (err == nil) != tc.valid {
+			if _, err := NewClient(client); (err == nil) != tc.valid {
 				t.Fatalf("unexpected allowed_targets validation: %v", err)
 			}
 		})

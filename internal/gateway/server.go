@@ -3,136 +3,45 @@ package gateway
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/tls"
 	"errors"
 	"log"
 	"net"
+	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 )
 
-const defaultProbeTimeout = 2 * time.Second
-
 type livenessProbe struct {
-	id    string
-	done  chan struct{}
-	alive bool
+	id       string
+	deadline time.Time
+	done     chan struct{}
 }
 
 type agent struct {
-	conn         net.Conn
-	writer       *controlWriter
-	ctx          context.Context
-	cancel       context.CancelFunc
-	dialFeedback bool
-	serverPing   bool
-	maxTunnels   int
-	version      string
-	probeMu      sync.Mutex
-	probe        *livenessProbe
-	// Lifecycle and counters are protected by Server.mu.
-	online          bool
-	pending         int
-	active          int
-	address         string
-	connectedAt     time.Time
-	lastHeartbeatAt time.Time
-}
+	conn                     net.Conn
+	writer                   *controlWriter
+	ctx                      context.Context
+	cancel                   context.CancelFunc
+	dialFeedback, serverPing bool
+	maxTunnels               int
+	version, address         string
 
-func (a *agent) finishProbe(p *livenessProbe, alive bool) {
-	a.probeMu.Lock()
-	if a.probe == p {
-		p.alive = alive
-		a.probe = nil
-		close(p.done)
-	}
-	a.probeMu.Unlock()
-}
-
-func (a *agent) completeProbe(id string) {
-	a.probeMu.Lock()
-	p := a.probe
-	if p != nil && (id == "" || p.id == id) {
-		p.alive = true
-		a.probe = nil
-		close(p.done)
-	}
-	a.probeMu.Unlock()
-}
-
-func (a *agent) failPendingProbe() {
-	a.probeMu.Lock()
-	p := a.probe
-	if p != nil {
-		p.alive = false
-		a.probe = nil
-		close(p.done)
-	}
-	a.probeMu.Unlock()
-}
-
-func (a *agent) probeAlive(deadline time.Time) bool {
-	if !a.serverPing {
-		return a.ctx.Err() == nil
-	}
-	if a.ctx.Err() != nil {
-		return false
-	}
-	a.probeMu.Lock()
-	p := a.probe
-	leader := p == nil
-	if leader {
-		p = &livenessProbe{id: randomID(), done: make(chan struct{})}
-		a.probe = p
-	}
-	a.probeMu.Unlock()
-	if leader {
-		go func() {
-			if err := a.writer.sendPriority(Message{Kind: "ping", ID: p.id}, deadline); err != nil {
-				a.finishProbe(p, false)
-				return
-			}
-			remaining := time.Until(deadline)
-			if remaining <= 0 {
-				a.finishProbe(p, false)
-				return
-			}
-			timer := time.NewTimer(remaining)
-			defer timer.Stop()
-			select {
-			case <-p.done:
-			case <-a.ctx.Done():
-				a.finishProbe(p, false)
-			case <-timer.C:
-				a.finishProbe(p, false)
-			}
-		}()
-	}
-	remaining := time.Until(deadline)
-	if remaining <= 0 {
-		select {
-		case <-p.done:
-			return p.alive
-		default:
-			return false
-		}
-	}
-	timer := time.NewTimer(remaining)
-	defer timer.Stop()
-	select {
-	case <-p.done:
-		return p.alive
-	case <-a.ctx.Done():
-		return false
-	case <-timer.C:
-		return false
-	}
+	// Protected by Server.mu. The writer is published when online becomes true.
+	online                       bool
+	probe                        *livenessProbe
+	pending, active              int
+	connectedAt, lastHeartbeatAt time.Time
 }
 
 type work struct {
 	conn  net.Conn
 	error string
 }
+
 type pending struct {
 	agent    *agent
 	deadline time.Time
@@ -141,45 +50,61 @@ type pending struct {
 }
 
 type serverRoute struct {
-	clientToken    [sha256.Size]byte
-	accessToken    [sha256.Size]byte
-	maxTunnels     int
-	busyRejects    uint64 // protected by Server.mu
-	lastOpenMicros int64
+	clientToken, accessToken [sha256.Size]byte
+	index                    int // stable position in the sorted client list
 }
 
 type Server struct {
 	config       ServerConfig
 	probeTimeout time.Duration
-	mu           sync.Mutex
-	agents       map[string]*agent
-	pending      map[string]*pending
-	routes       map[string]*serverRoute
-	tunnels      int // open requests including their reserved work connections
-	active       int
-}
+	routes       map[string]serverRoute
 
-func (s *Server) livenessProbeTimeout() time.Duration {
-	if s.probeTimeout > 0 {
-		return s.probeTimeout
-	}
-	return defaultProbeTimeout
+	mu              sync.Mutex
+	clients         []ClientInfo
+	agents          map[string]*agent
+	pending         map[string]*pending
+	tunnels, active int // Each tunnel reserves two slots, even while pending.
 }
 
 func NewServer(c ServerConfig) (*Server, error) {
-	if err := c.validate(); err != nil {
-		return nil, err
+	if c.Listen == "" || len(c.Routes) == 0 {
+		return nil, errors.New("listen and routes are required")
 	}
-	routes := make(map[string]*serverRoute, len(c.Routes))
-	for _, route := range c.Routes {
-		routes[route.ID] = &serverRoute{
-			clientToken: sha256.Sum256([]byte(route.ClientToken)),
-			accessToken: sha256.Sum256([]byte(route.AccessToken)),
-			maxTunnels:  route.MaxTunnels,
-		}
+	if (c.CertFile == "") != (c.KeyFile == "") {
+		return nil, errors.New("cert_file and key_file must both be set for TLS, or both omitted for plaintext TCP")
 	}
+	if c.MaxConnections == 0 {
+		c.MaxConnections = 1024
+	}
+	if c.MaxConnections < 2 {
+		return nil, errors.New("max_connections must be at least 2")
+	}
+	ordered := slices.Clone(c.Routes)
 	c.Routes = nil
-	return &Server{config: c, agents: map[string]*agent{}, pending: map[string]*pending{}, routes: routes}, nil
+	slices.SortFunc(ordered, func(a, b Route) int { return strings.Compare(a.ID, b.ID) })
+	s := &Server{
+		config: c, probeTimeout: 2 * time.Second,
+		agents: make(map[string]*agent), pending: make(map[string]*pending),
+		routes: make(map[string]serverRoute, len(ordered)), clients: make([]ClientInfo, len(ordered)),
+	}
+	for i, r := range ordered {
+		if !validID(r.ID) || (i > 0 && ordered[i-1].ID == r.ID) {
+			return nil, errors.New("route IDs must be unique and use 1-64 letters, digits, hyphens or underscores")
+		}
+		if r.ClientToken == "" || r.AccessToken == "" {
+			return nil, errors.New("client_token and access_token are required")
+		}
+		client, access := sha256.Sum256([]byte(r.ClientToken)), sha256.Sum256([]byte(r.AccessToken))
+		if subtle.ConstantTimeCompare(client[:], access[:]) == 1 {
+			return nil, errors.New("client and access tokens must be different")
+		}
+		if r.MaxTunnels < 0 {
+			return nil, errors.New("route max_tunnels must not be negative")
+		}
+		s.routes[r.ID] = serverRoute{client, access, i}
+		s.clients[i] = ClientInfo{ID: r.ID, Status: "offline", MaxTunnels: r.MaxTunnels}
+	}
+	return s, nil
 }
 
 func (s *Server) ListenAndServe(ctx context.Context) error {
@@ -190,30 +115,51 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	return s.Serve(ctx, ln)
 }
 
-// Listen binds a TLS or plaintext TCP listener according to the configuration.
-// The caller must pass the listener to Serve or close it.
-func (s *Server) Listen() (net.Listener, error) {
-	if s.config.CertFile == "" && s.config.KeyFile == "" {
-		ln, err := net.Listen("tcp", s.config.Listen)
-		if err == nil {
-			log.Print(PlainTCPWarning)
-		}
-		return ln, err
+// CheckTLS preflights a restart from the original working directory without binding a port.
+func (s *Server) CheckTLS(dir string) error {
+	_, err := s.tlsConfig(dir)
+	return err
+}
+
+func (s *Server) tlsConfig(dir string) (*tls.Config, error) {
+	if s.config.CertFile == "" {
+		return nil, nil
 	}
-	cert, err := tls.LoadX509KeyPair(s.config.CertFile, s.config.KeyFile)
+	resolve := func(path string) string {
+		if dir == "" || filepath.IsAbs(path) {
+			return path
+		}
+		return filepath.Join(dir, path)
+	}
+	cert, err := tls.LoadX509KeyPair(resolve(s.config.CertFile), resolve(s.config.KeyFile))
 	if err != nil {
 		return nil, errors.New("cannot load TLS certificate/key")
 	}
-	return tls.Listen("tcp", s.config.Listen, &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}})
+	return &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}}, nil
 }
 
-// Serve accepts a listener prepared by Listen; exposed for integration tests.
+// Listen binds a TLS or plaintext TCP listener according to the configuration.
+func (s *Server) Listen() (net.Listener, error) {
+	cfg, err := s.tlsConfig("")
+	if err != nil {
+		return nil, err
+	}
+	if cfg != nil {
+		return tls.Listen("tcp", s.config.Listen, cfg)
+	}
+	ln, err := net.Listen("tcp", s.config.Listen)
+	if err == nil {
+		log.Print(PlainTCPWarning)
+	}
+	return ln, err
+}
+
+// Serve accepts a listener prepared by Listen. Intake slots remain available
+// for work connections and busy responses when the committed budget is full.
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	connections := map[net.Conn]struct{}{}
-	// A bounded intake pool can authenticate and reject new requests even when
-	// the committed connection budget is full. It cannot add active tunnels.
 	maxHandshakes := min(128, max(4, s.config.MaxConnections))
 	handshakes := 0
 	stopAccept := context.AfterFunc(ctx, func() { _ = ln.Close() })
@@ -221,17 +167,15 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		stopAccept()
 		_ = ln.Close()
 		mu.Lock()
-		remaining := make([]net.Conn, 0, len(connections))
-		for c := range connections {
-			remaining = append(remaining, c)
-		}
+		remaining := connections
+		connections = nil // No more accepts. Deferred deletes on a nil map are safe.
 		mu.Unlock()
-		for _, c := range remaining {
+		for c := range remaining {
 			_ = c.Close()
 		}
 		wg.Wait()
 	}()
-	var acceptDelay time.Duration
+	var delay time.Duration
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -241,21 +185,15 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 			if !isTransientAcceptError(err) {
 				return err
 			}
-			if acceptDelay == 0 {
-				acceptDelay = 5 * time.Millisecond
-			} else {
-				acceptDelay = min(acceptDelay*2, time.Second)
-			}
-			timer := time.NewTimer(acceptDelay)
+			delay = min(max(5*time.Millisecond, delay*2), time.Second)
 			select {
 			case <-ctx.Done():
-				timer.Stop()
 				return nil
-			case <-timer.C:
+			case <-time.After(delay):
 			}
 			continue
 		}
-		acceptDelay = 0
+		delay = 0
 		mu.Lock()
 		if handshakes >= maxHandshakes || len(connections)-s.config.MaxConnections >= maxHandshakes || ctx.Err() != nil {
 			mu.Unlock()
@@ -289,18 +227,10 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 }
 
 func isTransientAcceptError(err error) bool {
-	if errors.Is(err, net.ErrClosed) {
-		return false
-	}
-	var netErr net.Error
-	if errors.As(err, &netErr) && netErr.Timeout() {
-		return true
-	}
+	var timeout interface{ Timeout() bool }
 	var temp interface{ Temporary() bool }
-	if errors.As(err, &temp) && temp.Temporary() {
-		return true
-	}
-	return isTransientAcceptErrno(err)
+	return !errors.Is(err, net.ErrClosed) && (errors.As(err, &timeout) && timeout.Timeout() ||
+		errors.As(err, &temp) && temp.Temporary() || isTransientAcceptErrno(err))
 }
 
 func reject(c net.Conn, code string) {
@@ -314,38 +244,26 @@ func (s *Server) handle(c net.Conn, admitted func()) {
 	if err != nil {
 		return
 	}
+	// Negotiated work streams only receive target bytes, even on rejection.
 	rejectFrame := func(code string) {
-		// A negotiated work stream only reads target data after its first
-		// frame. Close rejected work streams without injecting a Page frame.
 		if m.Kind != "work" || !m.DialFeedback {
 			reject(c, code)
 		}
 	}
-	route := s.routes[m.ClientID]
-	if route == nil {
+	route, ok := s.routes[m.ClientID]
+	if !ok {
 		rejectFrame("unauthorized")
 		return
 	}
+	info := &s.clients[route.index]
 	switch m.Kind {
-	case "register":
-		if !matchesToken(m.Token, route.clientToken) {
-			reject(c, "unauthorized")
-			return
-		}
-		s.register(c, m, deadline, admitted)
-	case "open":
-		if !matchesToken(m.Token, route.accessToken) {
-			reject(c, "unauthorized")
-			return
-		}
-		if m.Host == "" || len(m.Host) > 253 || m.Port == 0 {
-			reject(c, "invalidTarget")
-			return
-		}
-		s.open(c, m, deadline, admitted)
-	case "work":
+	case "register", "work":
 		if !matchesToken(m.Token, route.clientToken) {
 			rejectFrame("unauthorized")
+			return
+		}
+		if m.Kind == "register" {
+			s.register(c, m, info, deadline, admitted)
 			return
 		}
 		s.mu.Lock()
@@ -358,6 +276,15 @@ func (s *Server) handle(c net.Conn, admitted func()) {
 		admitted()
 		p.ready <- work{conn: c, error: m.Error}
 		<-p.closed
+	case "open":
+		switch {
+		case !matchesToken(m.Token, route.accessToken):
+			reject(c, "unauthorized")
+		case m.Host == "" || len(m.Host) > 253 || m.Port == 0:
+			reject(c, "invalidTarget")
+		default:
+			s.open(c, m, info, deadline, admitted)
+		}
 	default:
 		reject(c, "invalidKind")
 	}
@@ -373,12 +300,56 @@ func (s *Server) claimPendingLocked(id string, a *agent) *pending {
 	return p
 }
 
-func (s *Server) register(c net.Conn, m Message, deadline time.Time, admitted func()) {
+// Concurrent replacements share one ping. Never hold the server lock while
+// waiting for the old connection, and never evict a different registration.
+func (s *Server) install(info *ClientInfo, a *agent, deadline time.Time) (*agent, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	old := s.agents[info.ID]
+	if old != nil && old.ctx.Err() == nil {
+		if !old.online || !old.serverPing {
+			return nil, "clientAlreadyOnline"
+		}
+		if old.probe == nil {
+			p := &livenessProbe{id: RandomID(), deadline: time.Now().Add(s.probeTimeout), done: make(chan struct{})}
+			if p.deadline.After(deadline) || !old.writer.enqueuePriority(Message{Kind: "ping", ID: p.id}, p.deadline) {
+				return nil, "clientAlreadyOnline"
+			}
+			old.probe = p
+		} else if old.probe.deadline.After(deadline) {
+			return nil, "clientAlreadyOnline"
+		}
+		p := old.probe
+		s.mu.Unlock()
+		select {
+		case <-p.done:
+		case <-old.ctx.Done():
+		case <-time.After(time.Until(p.deadline)):
+		}
+		s.mu.Lock()
+		current := s.agents[info.ID]
+		if current != nil && (current != old || (old.probe != p && old.ctx.Err() == nil)) {
+			return nil, "clientAlreadyOnline"
+		}
+		old = current
+	}
+	if old == nil && len(s.agents)+2*s.tunnels >= s.config.MaxConnections {
+		info.BusyRejects++
+		return nil, "gatewayBusy"
+	}
+	if old != nil {
+		old.cancel()
+	}
+	s.agents[info.ID] = a
+	return old, ""
+}
+
+func (s *Server) register(c net.Conn, m Message, info *ClientInfo, deadline time.Time, admitted func()) {
 	ctx, cancel := context.WithCancel(context.Background())
-	id := m.ClientID
+	defer cancel()
 	limit := max(0, m.MaxTunnels)
-	if configured := s.routes[id].maxTunnels; configured > 0 && (limit == 0 || configured < limit) {
-		limit = configured
+	if info.MaxTunnels > 0 && (limit == 0 || info.MaxTunnels < limit) {
+		limit = info.MaxTunnels
 	}
 	a := &agent{
 		conn: c, ctx: ctx, cancel: cancel,
@@ -389,118 +360,55 @@ func (s *Server) register(c net.Conn, m Message, deadline time.Time, admitted fu
 	if a.version == "" {
 		a.version = LegacyClientVersion
 	}
-	var evicted *agent
-	s.mu.Lock()
-	existing := s.agents[id]
-	if existing != nil {
-		switch {
-		case existing.ctx.Err() != nil:
-			// Previous control session is already tearing down; reuse its agent slot.
-			evicted = existing
-			s.agents[id] = a
-		case existing.online && existing.serverPing:
-			s.mu.Unlock()
-			probeDeadline := time.Now().Add(s.livenessProbeTimeout())
-			if deadline.Before(probeDeadline) {
-				probeDeadline = deadline
-			}
-			if existing.probeAlive(probeDeadline) {
-				cancel()
-				reject(c, "clientAlreadyOnline")
-				return
-			}
-			s.mu.Lock()
-			switch s.agents[id] {
-			case existing:
-				evicted = existing
-				existing.cancel()
-				s.agents[id] = a
-			case nil:
-				if len(s.agents)+2*s.tunnels >= s.config.MaxConnections {
-					s.routes[id].busyRejects++
-					s.mu.Unlock()
-					cancel()
-					reject(c, "gatewayBusy")
-					return
-				}
-				s.agents[id] = a
-			default:
-				s.mu.Unlock()
-				cancel()
-				reject(c, "clientAlreadyOnline")
-				return
-			}
-		default:
-			// Legacy Clients do not understand Server-initiated ping frames.
-			s.mu.Unlock()
-			cancel()
-			reject(c, "clientAlreadyOnline")
-			return
-		}
-	} else {
-		if len(s.agents)+2*s.tunnels >= s.config.MaxConnections {
-			s.routes[id].busyRejects++
-			s.mu.Unlock()
-			cancel()
-			reject(c, "gatewayBusy")
-			return
-		}
-		s.agents[id] = a
+	old, code := s.install(info, a, deadline)
+	if code != "" {
+		reject(c, code)
+		return
 	}
-	s.mu.Unlock()
-	if evicted != nil {
-		evicted.cancel()
-		_ = evicted.conn.Close()
+	if old != nil {
+		_ = old.conn.Close()
 	}
-	a.writer = newControlWriter(ctx, c, func(error) {
-		cancel()
-		_ = c.Close()
-	})
 	admitted()
 	defer func() {
-		cancel()
-		a.failPendingProbe()
-		_ = c.Close()
-		a.writer.wait()
 		s.mu.Lock()
-		if s.agents[id] == a {
-			delete(s.agents, id)
+		if s.agents[m.ClientID] == a {
+			delete(s.agents, m.ClientID)
 		}
 		s.mu.Unlock()
 	}()
-	if a.writer.send(Message{Kind: "registered", DialFeedback: a.dialFeedback, ServerPing: a.serverPing}, deadline) != nil {
+	if WriteMessage(c, Message{Kind: "registered", DialFeedback: a.dialFeedback, ServerPing: a.serverPing}) != nil {
 		return
 	}
+	a.writer = newControlWriter(ctx, c, nil, func(error) { cancel(); _ = c.Close() })
+	defer func() { cancel(); _ = c.Close(); a.writer.wait() }()
 	s.mu.Lock()
 	a.online = true
 	a.connectedAt = time.Now().UTC()
 	s.mu.Unlock()
 	for {
 		_ = c.SetReadDeadline(time.Now().Add(35 * time.Second))
-		m, err := ReadMessage(c)
+		msg, err := ReadMessage(c)
 		if err != nil {
 			return
 		}
 		switch {
-		case m.Kind == "ping":
+		case msg.Kind == "ping", a.serverPing && msg.Kind == "pong":
 			s.mu.Lock()
 			a.lastHeartbeatAt = time.Now().UTC()
+			if p := a.probe; p != nil && (msg.Kind == "ping" || msg.ID == "" || p.id == msg.ID) {
+				close(p.done)
+				a.probe = nil
+			}
 			s.mu.Unlock()
-			a.completeProbe("")
-			if !a.writer.enqueuePriority(Message{Kind: "pong"}, time.Now().Add(handshakeTimeout)) {
+			if msg.Kind == "ping" && !a.writer.enqueuePriority(Message{Kind: "pong"}, time.Now().Add(handshakeTimeout)) {
 				return
 			}
-		case a.serverPing && m.Kind == "pong":
+		case a.dialFeedback && msg.Kind == "dialFailed":
 			s.mu.Lock()
-			a.lastHeartbeatAt = time.Now().UTC()
-			s.mu.Unlock()
-			a.completeProbe(m.ID)
-		case a.dialFeedback && m.Kind == "dialFailed":
-			s.mu.Lock()
-			p := s.claimPendingLocked(m.ID, a)
+			p := s.claimPendingLocked(msg.ID, a)
 			s.mu.Unlock()
 			if p != nil {
-				p.ready <- work{error: dialFailureCode(m.Error)}
+				p.ready <- work{error: msg.Error}
 			}
 		default:
 			return
@@ -508,38 +416,70 @@ func (s *Server) register(c net.Conn, m Message, deadline time.Time, admitted fu
 	}
 }
 
-func (s *Server) open(c net.Conn, m Message, deadline time.Time, admitted func()) {
+// One budget covers queueing, writing and pairing. A work connection or a
+// dial failure already acknowledges delivery, so no per-write ack is needed.
+func (p *pending) pair(request Message) work {
+	timeout := work{error: "targetTimeout"}
+	offline := work{error: "clientOffline"}
+	remaining := time.Until(p.deadline)
+	if remaining < minDialBudget {
+		return timeout
+	}
+	if p.agent.dialFeedback {
+		request.TimeoutMS = remaining.Milliseconds()
+	}
+	expired := time.After(remaining)
+	select {
+	case p.agent.writer.normal <- &controlRequest{msg: request, deadline: p.deadline}:
+	case <-p.agent.ctx.Done():
+		return offline
+	case <-expired:
+		return timeout
+	}
+	select {
+	case w := <-p.ready:
+		if w.conn == nil || w.error != "" {
+			w.error = dialFailureCode(w.error)
+		}
+		return w
+	case <-p.agent.ctx.Done():
+		return offline
+	case <-expired:
+		return timeout
+	}
+}
+
+func (s *Server) open(c net.Conn, m Message, info *ClientInfo, deadline time.Time, admitted func()) {
 	started := time.Now()
 	deadline = withTimeoutHint(deadline, m.TimeoutMS)
 	_ = c.SetWriteDeadline(deadline)
-	// Leave time to send the outcome before the caller's write budget expires.
+	// Leave time for the result frame within the original access deadline.
 	remaining := time.Until(deadline)
 	if remaining < minDialBudget {
 		reject(c, "targetTimeout")
 		return
 	}
 	pairDeadline := deadline.Add(-min(100*time.Millisecond, remaining/10))
-	route := s.routes[m.ClientID]
 	s.mu.Lock()
 	a := s.agents[m.ClientID]
-	if a == nil || !a.online || a.ctx.Err() != nil {
-		s.mu.Unlock()
-		reject(c, "clientOffline")
-		return
-	}
 	code := ""
-	if a.maxTunnels > 0 && a.active+a.pending >= a.maxTunnels {
+	switch {
+	case a == nil || !a.online || a.ctx.Err() != nil:
+		code = "clientOffline"
+	case a.maxTunnels > 0 && a.active+a.pending >= a.maxTunnels:
 		code = "clientBusy"
-	} else if s.tunnels >= (s.config.MaxConnections-len(s.agents))/2 {
+	case s.tunnels >= (s.config.MaxConnections-len(s.agents))/2:
 		code = "gatewayBusy"
 	}
 	if code != "" {
-		route.busyRejects++
+		if code != "clientOffline" {
+			info.BusyRejects++
+		}
 		s.mu.Unlock()
 		reject(c, code)
 		return
 	}
-	id := randomID()
+	id := RandomID()
 	p := &pending{agent: a, deadline: pairDeadline, ready: make(chan work, 1), closed: make(chan struct{})}
 	a.pending++
 	s.tunnels++
@@ -560,56 +500,32 @@ func (s *Server) open(c net.Conn, m Message, deadline time.Time, admitted func()
 		}
 		s.mu.Unlock()
 	}()
-	request := Message{Kind: "dial", ID: id, Host: m.Host, Port: m.Port}
-	if a.dialFeedback {
-		request.TimeoutMS = max(1, time.Until(pairDeadline).Milliseconds())
-	}
-	if err := a.writer.send(request, pairDeadline); err != nil {
-		if errors.Is(err, errControlWriteExpired) {
-			reject(c, "targetTimeout")
-			return
+	w := p.pair(Message{Kind: "dial", ID: id, Host: m.Host, Port: m.Port})
+	if w.error != "" {
+		if w.error == "clientBusy" {
+			s.mu.Lock()
+			info.BusyRejects++
+			s.mu.Unlock()
 		}
-		reject(c, "clientOffline")
-		a.cancel()
-		_ = a.conn.Close()
+		reject(c, w.error)
 		return
 	}
-	timer := time.NewTimer(time.Until(pairDeadline))
-	defer timer.Stop()
-	select {
-	case w := <-p.ready:
-		if w.error != "" {
-			code := dialFailureCode(w.error)
-			if code == "clientBusy" {
-				s.mu.Lock()
-				route.busyRejects++
-				s.mu.Unlock()
-			}
-			reject(c, code)
-			return
-		}
-		if a.ctx.Err() != nil {
-			reject(c, "clientOffline")
-			return
-		}
-		if WriteMessage(c, Message{Kind: "ready"}) != nil {
-			return
-		}
-		s.mu.Lock()
-		active = true
-		a.pending--
-		a.active++
-		s.active++
-		route.lastOpenMicros = time.Since(started).Microseconds()
-		s.mu.Unlock()
-		_ = c.SetDeadline(time.Time{})
-		_ = w.conn.SetDeadline(time.Time{})
-		stop := context.AfterFunc(a.ctx, func() { _ = c.Close(); _ = w.conn.Close() })
-		defer stop()
-		relay(c, w.conn)
-	case <-timer.C:
-		reject(c, "targetTimeout")
-	case <-a.ctx.Done():
+	if a.ctx.Err() != nil {
 		reject(c, "clientOffline")
+		return
 	}
+	if WriteMessage(c, Message{Kind: "ready"}) != nil {
+		return
+	}
+	s.mu.Lock()
+	active = true
+	a.pending--
+	a.active++
+	s.active++
+	info.LastOpenMicros = time.Since(started).Microseconds()
+	s.mu.Unlock()
+	_ = c.SetDeadline(time.Time{})
+	_ = w.conn.SetDeadline(time.Time{})
+	defer context.AfterFunc(a.ctx, func() { _ = c.Close(); _ = w.conn.Close() })()
+	relay(c, w.conn)
 }

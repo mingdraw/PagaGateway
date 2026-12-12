@@ -4,10 +4,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"net/http"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -23,8 +22,9 @@ type backgroundRegistration struct {
 }
 
 type backgroundInstance struct {
-	state backgroundState
-	path  string
+	state  backgroundState
+	path   string
+	status backgroundReply
 }
 
 func backgroundDirectory(executable string) (string, error) {
@@ -49,12 +49,7 @@ func checkBackgroundDirectory(directory string) error {
 
 func readBackgroundRegistration(path string) (backgroundRegistration, error) {
 	var registration backgroundRegistration
-	f, err := os.Open(path)
-	if err != nil {
-		return registration, err
-	}
-	defer f.Close()
-	if err := json.NewDecoder(io.LimitReader(f, 64<<10)).Decode(&registration); err != nil {
+	if err := readBackgroundJSON(path, &registration); err != nil {
 		return registration, err
 	}
 	if !filepath.IsAbs(registration.StatePath) || registration.Instance == "" {
@@ -143,14 +138,19 @@ func discoverBackgroundInstance(ctx context.Context, directory, role string) (ba
 		if err != nil || state.Instance != registration.Instance {
 			continue
 		}
-		if err := contactBackground(ctx, state, false); err != nil {
+		status, err := requestBackground(ctx, state, http.MethodGet, "/status")
+		if err != nil {
 			if ctx.Err() != nil {
 				return backgroundInstance{}, ctx.Err()
 			}
 			continue
 		}
 		seen[registration.StatePath] = true
-		instances = append(instances, backgroundInstance{state: state, path: registration.StatePath})
+		// Only reuse an immediate result. Probing other stale entries may take seconds.
+		if len(entries) > 1 {
+			status = backgroundReply{}
+		}
+		instances = append(instances, backgroundInstance{state: state, path: registration.StatePath, status: status})
 	}
 	if len(instances) == 0 {
 		return backgroundInstance{}, os.ErrNotExist

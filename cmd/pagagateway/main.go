@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -8,7 +9,6 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"flag"
@@ -53,15 +53,6 @@ func run(args []string) error {
 		fmt.Println(version)
 		return nil
 	}
-	if args[0] == "certificate" {
-		if len(args) > 1 && isHelp(args[1]) {
-			if len(args) != 2 {
-				return errors.New("unexpected positional arguments")
-			}
-			return writeHelp(os.Stdout, "certificate")
-		}
-		return certificate(args[1:])
-	}
 	// Re-exec entry point; the instance identifier is not an authentication token.
 	if args[0] == "_background" {
 		if len(args) != 6 || (args[1] != "server" && args[1] != "client") {
@@ -70,7 +61,7 @@ func run(args []string) error {
 		return runBackground(args[1], args[2], args[3], args[4], args[5])
 	}
 	role := args[0]
-	if role != "server" && role != "client" {
+	if role != "server" && role != "client" && role != "certificate" {
 		return errors.New("unknown command; use pagagateway help")
 	}
 	if len(args) > 1 && isHelp(args[1]) {
@@ -79,11 +70,16 @@ func run(args []string) error {
 		}
 		return writeHelp(os.Stdout, role)
 	}
-	action, remaining := "", args[1:]
-	if len(remaining) > 0 && !strings.HasPrefix(remaining[0], "-") {
-		action, remaining = remaining[0], remaining[1:]
+	if role == "certificate" {
+		return certificate(args[1:])
 	}
-	if action != "" && action != "run" && action != "start" && action != "status" && action != "stop" && action != "restart" && action != "clients" {
+	action, remaining := "run", args[1:]
+	if len(remaining) > 0 && !strings.HasPrefix(remaining[0], "-") {
+		action, remaining = cmp.Or(remaining[0], "run"), remaining[1:]
+	}
+	switch action {
+	case "run", "start", "status", "stop", "restart", "clients":
+	default:
 		return fmt.Errorf("unknown %s command; use pagagateway %s help", role, role)
 	}
 	if action == "clients" && role != "server" {
@@ -104,7 +100,7 @@ func run(args []string) error {
 	if flags.NArg() != 0 {
 		return errors.New("unexpected positional arguments")
 	}
-	foreground := action == "" || action == "run"
+	foreground := action == "run"
 	if *config == "" && (foreground || action == "start") {
 		return errors.New("-config is required")
 	}
@@ -120,7 +116,11 @@ func run(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if foreground {
-		return runGateway(ctx, role, *config, nil)
+		service, err := loadService(role, *config)
+		if err != nil {
+			return err
+		}
+		return service.run(ctx, nil)
 	}
 	if action == "clients" {
 		return listBackgroundClients(ctx, *config, *pidFile, *jsonOutput)
@@ -132,22 +132,14 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	statePath := *pidFile
-	if statePath == "" {
-		statePath = configPath + ".pid"
-	}
-	statePath, err = filepath.Abs(statePath)
+	statePath, err := filepath.Abs(cmp.Or(*pidFile, configPath+".pid"))
 	if err != nil {
 		return err
 	}
 	if statePath == configPath || statePath+".lock" == configPath {
 		return errors.New("-pidfile must not overwrite the configuration file")
 	}
-	logPath := *logFile
-	if logPath == "" {
-		logPath = filepath.Join(filepath.Dir(configPath), role+".log")
-	}
-	logPath, err = filepath.Abs(logPath)
+	logPath, err := filepath.Abs(cmp.Or(*logFile, filepath.Join(filepath.Dir(configPath), role+".log")))
 	if err != nil {
 		return err
 	}
@@ -157,48 +149,52 @@ func run(args []string) error {
 	return startBackground(ctx, role, configPath, statePath, logPath, "")
 }
 
-func runGateway(ctx context.Context, role, configPath string, ready func(*gateway.Server, *gateway.Client, bool) error) error {
-	switch role {
-	case "server":
-		var configValue gateway.ServerConfig
-		if err := gateway.LoadConfig(configPath, &configValue); err != nil {
-			return err
+type service struct {
+	server   *gateway.Server
+	client   *gateway.Client
+	plainTCP bool
+}
+
+// Restart preflight uses the same validation as foreground and background runs.
+func loadService(role, path string) (svc service, err error) {
+	if role == "client" {
+		cfg := gateway.ClientConfig{BuildVersion: version}
+		if err := gateway.LoadConfig(path, &cfg); err != nil {
+			return svc, err
 		}
-		s, err := gateway.NewServer(configValue)
-		if err != nil {
-			return err
+		svc.client, err = gateway.NewClient(cfg)
+		svc.plainTCP = strings.TrimSpace(cfg.Fingerprint) == ""
+	} else {
+		var cfg gateway.ServerConfig
+		if err := gateway.LoadConfig(path, &cfg); err != nil {
+			return svc, err
 		}
-		listener, err := s.Listen()
-		if err != nil {
-			return err
-		}
-		defer listener.Close()
-		if ready != nil {
-			if err := ready(s, nil, configValue.CertFile == ""); err != nil {
-				return err
-			}
-		}
-		log.Printf("Page server listening on %s", configValue.Listen)
-		return s.Serve(ctx, listener)
-	case "client":
-		var configValue gateway.ClientConfig
-		if err := gateway.LoadConfig(configPath, &configValue); err != nil {
-			return err
-		}
-		configValue.BuildVersion = version
-		c, err := gateway.NewClient(configValue)
-		if err != nil {
-			return err
-		}
-		if ready != nil {
-			if err := ready(nil, c, strings.TrimSpace(configValue.Fingerprint) == ""); err != nil {
-				return err
-			}
-		}
-		return c.Run(ctx)
-	default:
-		return errors.New("unknown command")
+		svc.server, err = gateway.NewServer(cfg)
+		svc.plainTCP = cfg.CertFile == ""
 	}
+	return svc, err
+}
+
+func (svc service) run(ctx context.Context, ready func() error) error {
+	var ln net.Listener
+	if svc.server != nil {
+		var err error
+		ln, err = svc.server.Listen()
+		if err != nil {
+			return err
+		}
+		defer ln.Close()
+	}
+	if ready != nil {
+		if err := ready(); err != nil {
+			return err
+		}
+	}
+	if svc.server == nil {
+		return svc.client.Run(ctx)
+	}
+	log.Printf("Page server listening on %s", ln.Addr())
+	return svc.server.Serve(ctx, ln)
 }
 
 func certificate(args []string) error {
@@ -235,31 +231,26 @@ func certificate(args []string) error {
 	if err != nil {
 		return err
 	}
-	// O_EXCL protects an existing deployment's certificate and key.
-	kf, err := os.OpenFile(*keyFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
+	if err := writePEM(*keyFile, 0600, "PRIVATE KEY", encodedKey); err != nil {
 		return err
 	}
-	if err = pem.Encode(kf, &pem.Block{Type: "PRIVATE KEY", Bytes: encodedKey}); err != nil {
-		kf.Close()
-		return err
-	}
-	if err = kf.Close(); err != nil {
-		return err
-	}
-	cf, err := os.OpenFile(*certFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
-	if err != nil {
+	if err := writePEM(*certFile, 0644, "CERTIFICATE", der); err != nil {
 		_ = os.Remove(*keyFile)
 		return err
 	}
-	if err = pem.Encode(cf, &pem.Block{Type: "CERTIFICATE", Bytes: der}); err != nil {
-		cf.Close()
-		return err
-	}
-	if err = cf.Close(); err != nil {
-		return err
-	}
-	digest := sha256.Sum256(der)
-	fmt.Printf("Server certificate SHA256:%s\n", hex.EncodeToString(digest[:]))
+	fmt.Printf("Server certificate SHA256:%x\n", sha256.Sum256(der))
 	return nil
+}
+
+func writePEM(path string, mode os.FileMode, kind string, data []byte) error {
+	// O_EXCL protects an existing deployment's certificate and key.
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
+		return err
+	}
+	err = pem.Encode(f, &pem.Block{Type: kind, Bytes: data})
+	if err = errors.Join(err, f.Close()); err != nil {
+		_ = os.Remove(path)
+	}
+	return err
 }

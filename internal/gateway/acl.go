@@ -1,235 +1,168 @@
 package gateway
 
 import (
+	"cmp"
 	"errors"
 	"net"
 	"net/netip"
+	"regexp"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 )
 
-type targetHostKind uint8
-
-const (
-	targetHostAny targetHostKind = iota
-	targetHostExactIP
-	targetHostCIDR
-	targetHostExactDomain
-	targetHostWildcardDomain
+var (
+	invalidTarget = errors.New("allowed_targets must contain \"*\" or valid host/CIDR/wildcard:port rules")
+	validDomain   = regexp.MustCompile("^[a-z0-9_-]+(\\.[a-z0-9_-]+)*$")
 )
 
-type targetRule struct {
-	allowAll  bool
-	hostKind  targetHostKind
-	addr      netip.Addr
-	prefix    netip.Prefix
-	host      string
-	portStart uint16
-	portEnd   uint16
+type portRange struct{ lo, hi uint16 }
+type ports []portRange
+
+// Preserve the union of overlapping ranges while making both bounds monotone.
+func (p ports) index() {
+	if len(p) < 2 {
+		return
+	}
+	slices.SortFunc(p, func(a, b portRange) int { return cmp.Compare(a.lo, b.lo) })
+	for i := 1; i < len(p); i++ {
+		p[i].hi = max(p[i].hi, p[i-1].hi)
+	}
 }
 
-func (r targetRule) matchesPort(port uint16) bool {
-	return port >= r.portStart && port <= r.portEnd
+func (p ports) allows(port uint16) bool {
+	if len(p) > 1 {
+		p = p[sort.Search(len(p), func(i int) bool { return p[i].hi >= port }):]
+	}
+	return len(p) != 0 && p[0].lo <= port && port <= p[0].hi
 }
 
-type exactTargetKey struct {
-	host string
-	port uint16
+func parsePorts(text string) (portRange, error) {
+	if text == "*" {
+		return portRange{1, 65535}, nil
+	}
+	first, last, span := strings.Cut(text, "-")
+	lo, err := strconv.ParseUint(first, 10, 16)
+	if err != nil || first[0] == '0' {
+		return portRange{}, invalidTarget
+	}
+	hi := lo
+	if span {
+		hi, err = strconv.ParseUint(last, 10, 16)
+		if err != nil || lo > hi || last[0] == '0' {
+			return portRange{}, invalidTarget
+		}
+	}
+	return portRange{uint16(lo), uint16(hi)}, nil
 }
 
+// Only configured prefix lengths and actual DNS label boundaries need lookups.
 type targetACL struct {
-	allowAll    bool
-	exactDomain map[exactTargetKey]struct{}
-	rules       []targetRule
+	allowAll          bool
+	anyHost           ports
+	networks          map[netip.Prefix]ports
+	lengths           []int
+	domains, suffixes map[string]ports
 }
 
 func compileTargetACL(entries []string) (*targetACL, error) {
 	if len(entries) == 0 {
 		return nil, errors.New("valid id and non-empty allowed_targets are required")
 	}
-	acl := &targetACL{
-		exactDomain: make(map[exactTargetKey]struct{}),
-	}
+	a := &targetACL{networks: make(map[netip.Prefix]ports), domains: make(map[string]ports), suffixes: make(map[string]ports)}
 	for _, entry := range entries {
-		rule, err := parseTargetRule(entry)
+		if entry == "*" {
+			a.allowAll = true
+			continue // Still validate every other rule.
+		}
+		host, text, err := net.SplitHostPort(entry)
+		if err != nil || host == "" || strings.ContainsAny(host, " \t\r\n%") {
+			return nil, invalidTarget
+		}
+		r, err := parsePorts(text)
 		if err != nil {
 			return nil, err
 		}
-		if rule.allowAll {
-			acl.allowAll = true
+		if host == "*" {
+			a.anyHost = append(a.anyHost, r)
 			continue
 		}
-		if rule.hostKind == targetHostExactDomain && rule.portStart == rule.portEnd {
-			acl.exactDomain[exactTargetKey{host: rule.host, port: rule.portStart}] = struct{}{}
+		var prefix netip.Prefix
+		if strings.Contains(host, "/") {
+			prefix, err = netip.ParsePrefix(host)
+			if err != nil {
+				return nil, invalidTarget
+			}
+			prefix = prefix.Masked()
+		} else if addr, err := netip.ParseAddr(host); err == nil {
+			prefix = netip.PrefixFrom(addr, addr.BitLen())
+		} else {
+			name, wildcard := strings.CutPrefix(host, "*.")
+			name = strings.TrimSuffix(strings.ToLower(name), ".")
+			if _, err := netip.ParseAddr(name); err == nil || len(name) > 253 || !validDomain.MatchString(name) {
+				return nil, invalidTarget
+			}
+			index := a.domains
+			if wildcard {
+				index = a.suffixes
+			}
+			index[name] = append(index[name], r)
 			continue
 		}
-		acl.rules = append(acl.rules, rule)
+		if !slices.Contains(a.lengths, prefix.Bits()) {
+			a.lengths = append(a.lengths, prefix.Bits())
+		}
+		a.networks[prefix] = append(a.networks[prefix], r)
 	}
-	return acl, nil
+	a.anyHost.index()
+	for _, p := range a.networks {
+		p.index()
+	}
+	for _, names := range []map[string]ports{a.domains, a.suffixes} {
+		for _, p := range names {
+			p.index()
+		}
+	}
+	return a, nil
 }
 
 func (a *targetACL) allowed(host string, port uint16) bool {
-	if port == 0 || host == "" || strings.ContainsAny(host, " \t\r\n%") {
+	if port == 0 || host == "" {
 		return false
 	}
-	if a.allowAll {
-		return true
+	if a.allowAll || (len(a.anyHost) != 0 && host != "." && a.anyHost.allows(port)) {
+		return !strings.ContainsAny(host, " \t\r\n%")
 	}
-	if addr, err := netip.ParseAddr(host); err == nil {
-		if addr.Zone() != "" {
-			return false
-		}
-		for _, rule := range a.rules {
-			if !rule.matchesPort(port) {
-				continue
-			}
-			switch rule.hostKind {
-			case targetHostAny:
-				return true
-			case targetHostExactIP:
-				if rule.addr == addr {
-					return true
-				}
-			case targetHostCIDR:
-				if rule.prefix.Contains(addr) {
-					return true
-				}
-			}
-		}
-		return false
-	}
-	norm := strings.TrimSuffix(strings.ToLower(host), ".")
-	if norm == "" {
-		return false
-	}
-	if _, ok := a.exactDomain[exactTargetKey{host: norm, port: port}]; ok {
-		return true
-	}
-	for _, rule := range a.rules {
-		if !rule.matchesPort(port) {
-			continue
-		}
-		switch rule.hostKind {
-		case targetHostAny:
-			return true
-		case targetHostExactDomain:
-			if rule.host == norm {
-				return true
-			}
-		case targetHostWildcardDomain:
-			if strings.HasSuffix(norm, "."+rule.host) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-const errInvalidAllowedTarget = `allowed_targets must contain "*" or valid host/CIDR/wildcard:port rules`
-
-func parseTargetRule(raw string) (targetRule, error) {
-	if raw == "" || raw != strings.TrimSpace(raw) {
-		return targetRule{}, errors.New(errInvalidAllowedTarget)
-	}
-	if raw == "*" {
-		return targetRule{allowAll: true}, nil
-	}
-	host, portText, err := net.SplitHostPort(raw)
-	if err != nil || host == "" || portText == "" {
-		return targetRule{}, errors.New(errInvalidAllowedTarget)
-	}
-	if strings.ContainsAny(host, " \t\r\n%") {
-		return targetRule{}, errors.New(errInvalidAllowedTarget)
-	}
-	portStart, portEnd, err := parsePortSpec(portText)
-	if err != nil {
-		return targetRule{}, errors.New(errInvalidAllowedTarget)
-	}
-	rule := targetRule{portStart: portStart, portEnd: portEnd}
-	switch {
-	case host == "*":
-		rule.hostKind = targetHostAny
-		return rule, nil
-	case strings.Contains(host, "/"):
-		prefix, err := netip.ParsePrefix(host)
-		if err != nil || prefix.Addr().Zone() != "" {
-			return targetRule{}, errors.New(errInvalidAllowedTarget)
-		}
-		rule.hostKind = targetHostCIDR
-		rule.prefix = prefix.Masked()
-		return rule, nil
-	case strings.HasPrefix(host, "*."):
-		suffix := strings.TrimSuffix(strings.ToLower(host[2:]), ".")
-		if !isValidDomainSuffix(suffix) {
-			return targetRule{}, errors.New(errInvalidAllowedTarget)
-		}
-		rule.hostKind = targetHostWildcardDomain
-		rule.host = suffix
-		return rule, nil
-	case strings.Contains(host, "*"):
-		return targetRule{}, errors.New(errInvalidAllowedTarget)
-	}
-	if addr, err := netip.ParseAddr(host); err == nil {
-		if addr.Zone() != "" {
-			return targetRule{}, errors.New(errInvalidAllowedTarget)
-		}
-		rule.hostKind = targetHostExactIP
-		rule.addr = addr
-		return rule, nil
-	}
-	norm := strings.TrimSuffix(strings.ToLower(host), ".")
-	if !isValidDomainSuffix(norm) {
-		return targetRule{}, errors.New(errInvalidAllowedTarget)
-	}
-	rule.hostKind = targetHostExactDomain
-	rule.host = norm
-	return rule, nil
-}
-
-func parsePortSpec(text string) (uint16, uint16, error) {
-	if text == "*" {
-		return 1, 65535, nil
-	}
-	if startText, endText, ok := strings.Cut(text, "-"); ok {
-		start, err1 := parseCanonicalPort(startText)
-		end, err2 := parseCanonicalPort(endText)
-		if err1 != nil || err2 != nil || start > end {
-			return 0, 0, errors.New("invalid port range")
-		}
-		return start, end, nil
-	}
-	port, err := parseCanonicalPort(text)
-	if err != nil {
-		return 0, 0, err
-	}
-	return port, port, nil
-}
-
-func parseCanonicalPort(text string) (uint16, error) {
-	n, err := strconv.ParseUint(text, 10, 16)
-	if err != nil || n == 0 || strconv.FormatUint(n, 10) != text {
-		return 0, errors.New("invalid port")
-	}
-	return uint16(n), nil
-}
-
-func isValidDomainSuffix(domain string) bool {
-	if domain == "" || len(domain) > 253 {
-		return false
-	}
-	if _, err := netip.ParseAddr(domain); err == nil {
-		return false
-	}
-	for _, label := range strings.Split(domain, ".") {
-		if label == "" {
-			return false
-		}
-		for i := 0; i < len(label); i++ {
-			b := label[i]
-			if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '-' || b == '_') {
+	if (host[0] >= '0' && host[0] <= '9') || strings.Contains(host, ":") {
+		if addr, err := netip.ParseAddr(host); err == nil {
+			if addr.Zone() != "" {
 				return false
 			}
+			for _, bits := range a.lengths {
+				if p, err := addr.Prefix(bits); err == nil && a.networks[p].allows(port) {
+					return true
+				}
+			}
+			return false
 		}
 	}
-	return true
+	if (len(a.domains) == 0 && len(a.suffixes) == 0) || strings.ContainsAny(host, " \t\r\n%") {
+		return false
+	}
+	name := strings.TrimSuffix(strings.ToLower(host), ".")
+	if a.domains[name].allows(port) {
+		return true
+	}
+	for len(a.suffixes) != 0 {
+		_, rest, ok := strings.Cut(name, ".")
+		if !ok {
+			break
+		}
+		if a.suffixes[rest].allows(port) {
+			return true
+		}
+		name = rest
+	}
+	return false
 }

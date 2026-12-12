@@ -181,3 +181,23 @@ func TestPairingBudgetAndNegotiatedFailure(t *testing.T) {
 	}
 	readFixtureMessage(t, control, "pong")
 }
+
+func TestPairingNeverForwardsClientSuppliedErrors(t *testing.T) {
+	f := capacityFixture(t, 3, 1)
+	control, reg := f.request(t, Message{Kind: "register", ClientID: "office", Token: testClientToken, DialFeedback: true})
+	if !reg.DialFeedback {
+		t.Fatal("feedback unavailable")
+	}
+	f.waitOnline(t, true)
+	for _, reason := range []string{"", "untrusted message", "clientOffline"} {
+		access := sendFixtureMessage(t, f.address, openMessage("127.0.0.1:22"))
+		id := readFixtureMessage(t, control, "dial").ID
+		if err := WriteMessage(control, Message{Kind: "dialFailed", ID: id, Error: reason}); err != nil {
+			t.Fatal(err)
+		}
+		if reply := readFixtureMessage(t, access, "error"); reply.Error != "targetUnavailable" {
+			t.Fatalf("unexpected dial failure code %q", reply.Error)
+		}
+		waitTunnelCounts(t, f.s, 0, 0)
+	}
+}

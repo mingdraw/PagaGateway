@@ -2,10 +2,7 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/subtle"
-	"crypto/tls"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,7 +13,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -47,23 +43,22 @@ type backgroundReply struct {
 	ServerStatus *gateway.ServerStatus `json:"server_status,omitempty"`
 }
 
-func randomID() (string, error) {
-	var data [32]byte
-	if _, err := rand.Read(data[:]); err != nil {
-		return "", err
+func readBackgroundJSON(path string, value any) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
 	}
-	return hex.EncodeToString(data[:]), nil
+	defer f.Close()
+	if err := json.NewDecoder(io.LimitReader(f, 64<<10)).Decode(value); err != nil {
+		return errors.New("invalid background state file")
+	}
+	return nil
 }
 
 func readBackgroundState(path, role, config string) (backgroundState, error) {
 	var state backgroundState
-	f, err := os.Open(path)
-	if err != nil {
+	if err := readBackgroundJSON(path, &state); err != nil {
 		return state, err
-	}
-	defer f.Close()
-	if err := json.NewDecoder(io.LimitReader(f, 64<<10)).Decode(&state); err != nil {
-		return state, errors.New("invalid background state file")
 	}
 	host, _, err := net.SplitHostPort(state.Address)
 	if err != nil || host != "127.0.0.1" || state.PID <= 0 || state.Secret == "" || state.Instance == "" || state.Role != role || !filepath.IsAbs(state.Config) || (config != "" && state.Config != config) || (state.WorkDir != "" && !filepath.IsAbs(state.WorkDir)) {
@@ -82,11 +77,7 @@ func writeBackgroundJSON(path string, value any) error {
 		return err
 	}
 	defer os.Remove(f.Name())
-	if err := json.NewEncoder(f).Encode(value); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
+	if err := errors.Join(json.NewEncoder(f).Encode(value), f.Close()); err != nil {
 		return err
 	}
 	return os.Rename(f.Name(), path)
@@ -103,6 +94,12 @@ func contactBackground(ctx context.Context, state backgroundState, stop bool) er
 	return err
 }
 
+var managementClient = &http.Client{
+	Timeout:       time.Second,
+	Transport:     &http.Transport{DisableKeepAlives: true}, // no environment proxy
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
 func requestBackground(ctx context.Context, state backgroundState, method, path string) (backgroundReply, error) {
 	var reply backgroundReply
 	req, err := http.NewRequestWithContext(ctx, method, "http://"+state.Address+path, nil)
@@ -110,14 +107,7 @@ func requestBackground(ctx context.Context, state backgroundState, method, path 
 		return reply, err
 	}
 	req.Header.Set("Authorization", "Bearer "+state.Secret)
-	client := &http.Client{
-		Timeout:   time.Second,
-		Transport: &http.Transport{DisableKeepAlives: true}, // no environment proxy
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-	response, err := client.Do(req)
+	response, err := managementClient.Do(req)
 	if err != nil {
 		return reply, errBackgroundNotResponding
 	}
@@ -138,6 +128,25 @@ func requestBackground(ctx context.Context, state backgroundState, method, path 
 	return reply, nil
 }
 
+var errBackgroundExited = errors.New("background process exited")
+
+// Check promptly on fast local starts/stops, backing off when initialization is slow.
+func waitBackground(ctx context.Context, exited <-chan error, ready func() bool) error {
+	timeout := time.After(backgroundTimeout)
+	for delay := time.Millisecond; !ready(); delay = min(delay*2, 50*time.Millisecond) {
+		select {
+		case <-exited:
+			return errBackgroundExited
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timeout:
+			return context.DeadlineExceeded
+		case <-time.After(delay):
+		}
+	}
+	return nil
+}
+
 func startBackground(ctx context.Context, role, config, statePath, logPath, workDir string) error {
 	if workDir == "" {
 		var err error
@@ -151,10 +160,7 @@ func startBackground(ctx context.Context, role, config, statePath, logPath, work
 			return fmt.Errorf("Page %s is already running (PID %d)", role, state.PID)
 		}
 	}
-	instance, err := randomID()
-	if err != nil {
-		return err
-	}
+	instance := gateway.RandomID()
 	executable, err := os.Executable()
 	if err != nil {
 		return err
@@ -173,31 +179,27 @@ func startBackground(ctx context.Context, role, config, statePath, logPath, work
 	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
-	deadline := time.NewTimer(backgroundTimeout)
-	defer deadline.Stop()
-	ticker := time.NewTicker(50 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		state, err := readBackgroundState(statePath, role, config)
-		if err == nil && state.Instance == instance && contactBackground(ctx, state, false) == nil {
-			if role == "server" && state.PlainTCP {
-				fmt.Fprintln(os.Stderr, gateway.PlainTCPWarning)
-			}
-			fmt.Printf("Page %s started in background (PID %d)\nLog: %s\n", role, state.PID, logPath)
-			return nil
-		}
-		select {
-		case <-done:
-			return fmt.Errorf("Page %s could not start; see %s", role, logPath)
-		case <-ctx.Done():
-			_ = cmd.Process.Kill()
-			return ctx.Err()
-		case <-deadline.C:
-			_ = cmd.Process.Kill()
-			return fmt.Errorf("Page %s startup timed out; see %s", role, logPath)
-		case <-ticker.C:
-		}
+	var state backgroundState
+	err = waitBackground(ctx, done, func() bool {
+		var readErr error
+		state, readErr = readBackgroundState(statePath, role, config)
+		return readErr == nil && state.Instance == instance && contactBackground(ctx, state, false) == nil
+	})
+	if err == errBackgroundExited {
+		return fmt.Errorf("Page %s could not start; see %s", role, logPath)
 	}
+	if err != nil {
+		_ = cmd.Process.Kill()
+		if err == context.DeadlineExceeded {
+			return fmt.Errorf("Page %s startup timed out; see %s", role, logPath)
+		}
+		return err
+	}
+	if role == "server" && state.PlainTCP {
+		fmt.Fprintln(os.Stderr, gateway.PlainTCPWarning)
+	}
+	fmt.Printf("Page %s started in background (PID %d)\nLog: %s\n", role, state.PID, logPath)
+	return nil
 }
 
 func manageBackground(ctx context.Context, action, role, config, statePath string) error {
@@ -217,9 +219,12 @@ func manageBackground(ctx context.Context, action, role, config, statePath strin
 	}
 	state := instance.state
 	if action == "status" {
-		reply, err := requestBackground(ctx, state, http.MethodGet, "/status")
-		if err != nil {
-			return fmt.Errorf("Page %s is not responding; start can recover a stale state file", role)
+		reply := instance.status
+		if reply.PID == 0 { // Explicit state paths skip discovery.
+			reply, err = requestBackground(ctx, state, http.MethodGet, "/status")
+			if err != nil {
+				return fmt.Errorf("Page %s is not responding; start can recover a stale state file", role)
+			}
 		}
 		fmt.Printf("Page %s is running (PID %d)\nConfig: %s\nLog: %s\n", role, state.PID, state.Config, state.Log)
 		if role == "client" {
@@ -293,33 +298,11 @@ func validateRestartConfiguration(state backgroundState, statePath string) error
 	if info, err := os.Stat(state.WorkDir); err != nil || !info.IsDir() {
 		return errors.New("the original startup directory is unavailable")
 	}
-	if state.Role == "client" {
-		var config gateway.ClientConfig
-		if err := gateway.LoadConfig(state.Config, &config); err != nil {
-			return err
-		}
-		_, err := gateway.NewClient(config)
+	svc, err := loadService(state.Role, state.Config)
+	if err != nil || svc.server == nil {
 		return err
 	}
-	var config gateway.ServerConfig
-	if err := gateway.LoadConfig(state.Config, &config); err != nil {
-		return err
-	}
-	if _, err := gateway.NewServer(config); err != nil {
-		return err
-	}
-	if config.CertFile != "" {
-		resolve := func(path string) string {
-			if filepath.IsAbs(path) {
-				return path
-			}
-			return filepath.Join(state.WorkDir, path)
-		}
-		if _, err := tls.LoadX509KeyPair(resolve(config.CertFile), resolve(config.KeyFile)); err != nil {
-			return errors.New("cannot load TLS certificate/key")
-		}
-	}
-	return nil
+	return svc.server.CheckTLS(state.WorkDir)
 }
 
 func stopBackgroundInstance(ctx context.Context, instance backgroundInstance) error {
@@ -327,30 +310,20 @@ func stopBackgroundInstance(ctx context.Context, instance backgroundInstance) er
 	if err := contactBackground(ctx, state, true); err != nil {
 		return fmt.Errorf("Page %s is not responding; start can recover a stale state file", state.Role)
 	}
-	deadline := time.NewTimer(backgroundTimeout)
-	defer deadline.Stop()
-	ticker := time.NewTicker(50 * time.Millisecond)
-	defer ticker.Stop()
-	for {
+	err := waitBackground(ctx, nil, func() bool {
 		current, err := readBackgroundState(statePath, state.Role, state.Config)
-		stopped := err == nil && current.Instance != state.Instance
 		if errors.Is(err, os.ErrNotExist) {
 			if lock, lockErr := lockBackground(statePath + ".lock"); lockErr == nil {
 				lock.Close()
-				stopped = true
+				return true
 			}
 		}
-		if stopped {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-deadline.C:
-			return fmt.Errorf("Page %s has not finished stopping; check status and log", state.Role)
-		case <-ticker.C:
-		}
+		return err == nil && current.Instance != state.Instance
+	})
+	if err == context.DeadlineExceeded {
+		return fmt.Errorf("Page %s has not finished stopping; check status and log", state.Role)
 	}
+	return err
 }
 
 func runBackground(role, config, statePath, logPath, instance string) error {
@@ -363,20 +336,19 @@ func runBackground(role, config, statePath, logPath, instance string) error {
 		return fmt.Errorf("cannot acquire background instance lock: %w", err)
 	}
 	defer lock.Close()
+	svc, err := loadService(role, config)
+	if err != nil {
+		return err
+	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return err
 	}
 	defer listener.Close()
-	secret, err := randomID()
-	if err != nil {
-		return err
-	}
-	state := backgroundState{PID: os.Getpid(), Role: role, Config: config, Log: logPath, Address: listener.Addr().String(), Instance: instance, Secret: secret, WorkDir: workDir}
+	secret := gateway.RandomID()
+	state := backgroundState{PID: os.Getpid(), Role: role, Config: config, Log: logPath, Address: listener.Addr().String(), Instance: instance, Secret: secret, WorkDir: workDir, PlainTCP: svc.plainTCP}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	var runningServer atomic.Pointer[gateway.Server]
-	var runningClient atomic.Pointer[gateway.Client]
 	server := &http.Server{
 		ReadHeaderTimeout: 2 * time.Second,
 		ReadTimeout:       2 * time.Second,
@@ -388,36 +360,28 @@ func runBackground(role, config, statePath, logPath, instance string) error {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
-			if role == "server" && r.Method == http.MethodGet && r.URL.Path == "/clients" {
-				s := runningServer.Load()
-				if s == nil {
-					http.Error(w, "server is starting", http.StatusServiceUnavailable)
-					return
-				}
-				w.Header().Set("Content-Type", "application/json")
-				_ = json.NewEncoder(w).Encode(backgroundReply{PID: state.PID, Instance: state.Instance, Clients: s.Clients()})
-				return
-			}
+			reply := backgroundReply{PID: state.PID, Instance: state.Instance}
 			stop := r.Method == http.MethodPost && r.URL.Path == "/stop"
-			if !stop && !(r.Method == http.MethodGet && r.URL.Path == "/status") {
+			switch {
+			case stop:
+			case r.Method == http.MethodGet && r.URL.Path == "/clients" && svc.server != nil:
+				reply.Clients = svc.server.Clients()
+			case r.Method == http.MethodGet && r.URL.Path == "/status":
+				if svc.client != nil {
+					status := svc.client.Status()
+					reply.ClientStatus = &status
+				} else {
+					status := svc.server.Status()
+					reply.ServerStatus = &status
+				}
+			default:
 				http.NotFound(w, r)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			reply := backgroundReply{PID: state.PID, Instance: state.Instance}
-			if c := runningClient.Load(); !stop && c != nil {
-				status := c.Status()
-				reply.ClientStatus = &status
-			}
-			if s := runningServer.Load(); !stop && s != nil {
-				status := s.Status()
-				reply.ServerStatus = &status
-			}
 			_ = json.NewEncoder(w).Encode(reply)
 			if stop {
-				if f, ok := w.(http.Flusher); ok {
-					f.Flush()
-				}
+				_ = http.NewResponseController(w).Flush()
 				cancel()
 			}
 		}),
@@ -441,11 +405,7 @@ func runBackground(role, config, statePath, logPath, instance string) error {
 			unregister()
 		}
 	}()
-	return runGateway(ctx, role, config, func(s *gateway.Server, c *gateway.Client, plainTCP bool) error {
-		runningServer.Store(s)
-		runningClient.Store(c)
-		state.PlainTCP = plainTCP
-		var err error
+	return svc.run(ctx, func() error {
 		unregister, err = registerBackgroundInstance(statePath, instance)
 		if err != nil {
 			return err

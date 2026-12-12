@@ -82,15 +82,24 @@ func TestClientListLifecycle(t *testing.T) {
 }
 
 func TestClientListIncludesConfiguredRoutesInIDOrder(t *testing.T) {
-	s, err := NewServer(ServerConfig{Listen: "unused", CertFile: "unused", KeyFile: "unused", Routes: []Route{
+	config := ServerConfig{Listen: "unused", CertFile: "unused", KeyFile: "unused", Routes: []Route{
 		{ID: "z-office", ClientToken: "z-client", AccessToken: "z-access"},
 		{ID: "a-office", ClientToken: "a-client", AccessToken: "a-access"},
-	}})
+	}}
+	s, err := NewServer(config)
 	if err != nil {
 		t.Fatal(err)
 	}
 	clients := s.Clients()
 	if len(clients) != 2 || clients[0].ID != "a-office" || clients[1].ID != "z-office" || clients[0].Status != "offline" || clients[1].Status != "offline" {
 		t.Fatalf("configured clients were not sorted: %+v", clients)
+	}
+	clients[0].ID = "edited"
+	if config.Routes[0].ID != "z-office" || s.Clients()[0].ID != "a-office" {
+		t.Fatal("client index aliased input routes or a returned snapshot")
+	}
+	config.Routes = append(config.Routes, config.Routes[0])
+	if _, err := NewServer(config); err == nil {
+		t.Fatal("duplicate route accepted")
 	}
 }

@@ -2,11 +2,54 @@ package gateway
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
 	"net"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestResumedWorkConnectionStillChecksPin(t *testing.T) {
+	f := setup(t)
+	cfg := ClientConfig{Server: f.address, Fingerprint: f.fingerprint, ID: "office", Token: testClientToken, Allow: []string{"*"}}
+	client, err := NewClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	ctrl, err := client.dial(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctrl.Close()
+	_ = ctrl.SetDeadline(time.Now().Add(3 * time.Second))
+	if err := WriteMessage(ctrl, Message{Kind: "register", ClientID: cfg.ID, Token: cfg.Token}); err != nil {
+		t.Fatal(err)
+	}
+	readFixtureMessage(t, ctrl, "registered") // consume the TLS ticket
+	work, err := client.dial(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer work.Close()
+	if !work.(*tls.Conn).ConnectionState().DidResume {
+		t.Fatal("work connection did not reuse the control session ticket")
+	}
+	cfg.Fingerprint = strings.Repeat("0", 64)
+	wrong, err := NewClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrong.tls.ClientSessionCache = client.tls.ClientSessionCache
+	if c, err := wrong.dial(ctx); err == nil {
+		c.Close()
+		t.Fatal("resumption bypassed pin validation")
+	} else if !errors.Is(err, errRelayFingerprintMismatch) {
+		t.Fatalf("unexpected resumed handshake failure: %v", err)
+	}
+}
 
 func TestAllowedTargetsMatching(t *testing.T) {
 	for _, tc := range []struct {
@@ -41,6 +84,23 @@ func TestAllowedTargetsMatching(t *testing.T) {
 		{"any host specific port", []string{"*:443"}, "api.example.com", 443, true},
 		{"any host wrong port", []string{"*:443"}, "api.example.com", 80, false},
 		{"ipv6 zone rejected", []string{"*"}, "::1%lo0", 22, false},
+		{"IPv6 canonical address", []string{"[::1]:443"}, "0:0:0:0:0:0:0:1", 443, true},
+		{"IPv6 zone rejected on subnet", []string{"[::/0]:443"}, "::1%en0", 443, false},
+		{"IPv4 mapped is not IPv4", []string{"10.0.0.0/8:22"}, "::ffff:10.0.0.1", 22, false},
+		{"noncanonical subnet", []string{"10.20.30.12/24:22"}, "10.20.30.20", 22, true},
+		{"overlapping masks", []string{"10.0.0.0/8:22", "10.1.0.0/16:80"}, "10.1.2.3", 80, true},
+		{"repeated address", []string{"10.1.2.3:80", "10.1.2.3:100-200"}, "10.1.2.3", 199, true},
+		{"port gap", []string{"db:1-10", "db:12"}, "DB.", 11, false},
+		{"nested ports", []string{"db:10-20", "db:1-80", "db:15-19"}, "db", 69, true},
+		{"overlapping subnet ports", []string{"10.0.0.0/8:40-100", "10.0.0.0/8:1-60"}, "10.1.2.3", 80, true},
+		{"disjoint any host", []string{"*:8080", "*:80-443"}, "x", 444, false},
+		{"disjoint suffix", []string{"*.example:3000-4000", "*.example:20-22"}, "x.example", 22, true},
+		{"nested suffixes", []string{"*.corp:22", "*.dev.corp:80"}, "host.dev.corp", 22, true},
+		{"suffix cannot match IP", []string{"*.0.1:22"}, "127.0.0.1", 22, false},
+		{"numeric domain", []string{"1.example:22"}, "1.EXAMPLE.", 22, true},
+		{"invalid wildcard host", []string{"*.internal:*"}, "a b.internal", 22, false},
+		{"empty normalized host", []string{"*:22"}, ".", 22, false},
+		{"all still rejects whitespace", []string{"*"}, "a b.internal", 22, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client, err := NewClient(ClientConfig{Server: "127.0.0.1:1", ID: "office", Token: "fixture-token", Allow: tc.allow})

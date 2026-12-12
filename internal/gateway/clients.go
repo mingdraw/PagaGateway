@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"sort"
 	"strings"
 	"time"
 )
@@ -64,26 +63,23 @@ func (s *Server) Status() ServerStatus {
 // Clients returns a detached snapshot sorted by Client ID. Address is the peer
 // address observed by this Server, including the source TCP port.
 func (s *Server) Clients() []ClientInfo {
+	clients := make([]ClientInfo, len(s.clients))
 	s.mu.Lock()
-	clients := make([]ClientInfo, 0, len(s.routes))
-	for id, route := range s.routes {
-		info := ClientInfo{
-			ID: id, Status: "offline", MaxTunnels: route.maxTunnels,
-			BusyRejects: route.busyRejects, LastOpenMicros: route.lastOpenMicros,
+	defer s.mu.Unlock()
+	copy(clients, s.clients)
+	for id, a := range s.agents {
+		if !a.online {
+			continue
 		}
-		if a := s.agents[id]; a != nil && a.online {
-			connectedAt := a.connectedAt
-			info.Status, info.Address, info.ConnectedAt = "online", a.address, &connectedAt
-			info.ClientVersion = a.version
-			info.ActiveTunnels, info.PendingTunnels, info.MaxTunnels = a.active, a.pending, a.maxTunnels
-			if !a.lastHeartbeatAt.IsZero() {
-				lastHeartbeatAt := a.lastHeartbeatAt
-				info.LastHeartbeatAt = &lastHeartbeatAt
-			}
+		info := &clients[s.routes[id].index]
+		connectedAt := a.connectedAt
+		info.Status, info.Address, info.ConnectedAt = "online", a.address, &connectedAt
+		info.ClientVersion = a.version
+		info.ActiveTunnels, info.PendingTunnels, info.MaxTunnels = a.active, a.pending, a.maxTunnels
+		if !a.lastHeartbeatAt.IsZero() {
+			lastHeartbeatAt := a.lastHeartbeatAt
+			info.LastHeartbeatAt = &lastHeartbeatAt
 		}
-		clients = append(clients, info)
 	}
-	s.mu.Unlock()
-	sort.Slice(clients, func(i, j int) bool { return clients[i].ID < clients[j].ID })
 	return clients
 }

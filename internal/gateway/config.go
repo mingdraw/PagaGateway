@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
 	"os"
 	"strings"
 )
@@ -62,39 +61,6 @@ func LoadConfig(path string, value any) error {
 	return nil
 }
 
-func (c *ServerConfig) validate() error {
-	if c.Listen == "" || len(c.Routes) == 0 {
-		return errors.New("listen and routes are required")
-	}
-	if (c.CertFile == "") != (c.KeyFile == "") {
-		return errors.New("cert_file and key_file must both be set for TLS, or both omitted for plaintext TCP")
-	}
-	if c.MaxConnections == 0 {
-		c.MaxConnections = 1024
-	}
-	if c.MaxConnections < 2 {
-		return errors.New("max_connections must be at least 2")
-	}
-	seen := map[string]bool{}
-	for i := range c.Routes {
-		r := &c.Routes[i]
-		if !validID(r.ID) || seen[r.ID] {
-			return errors.New("route IDs must be unique and use 1-64 letters, digits, hyphens or underscores")
-		}
-		seen[r.ID] = true
-		if r.ClientToken == "" || r.AccessToken == "" {
-			return errors.New("client_token and access_token are required")
-		}
-		if equalToken(r.ClientToken, r.AccessToken) {
-			return errors.New("client and access tokens must be different")
-		}
-		if r.MaxTunnels < 0 {
-			return errors.New("route max_tunnels must not be negative")
-		}
-	}
-	return nil
-}
-
 func validID(id string) bool {
 	if len(id) == 0 || len(id) > 64 {
 		return false
@@ -105,28 +71,6 @@ func validID(id string) bool {
 		}
 	}
 	return true
-}
-
-func (c *ClientConfig) validate() error {
-	if _, _, err := net.SplitHostPort(c.Server); err != nil {
-		return errors.New("server must be host:port")
-	}
-	if !validID(c.ID) || len(c.Allow) == 0 {
-		return errors.New("valid id and non-empty allowed_targets are required")
-	}
-	if _, err := compileTargetACL(c.Allow); err != nil {
-		return err
-	}
-	if c.MaxTunnels == 0 {
-		c.MaxTunnels = 128
-	}
-	if c.MaxTunnels < 1 {
-		return errors.New("max_tunnels must be positive")
-	}
-	if c.Token == "" {
-		return errors.New("token is required")
-	}
-	return nil
 }
 
 // Pinning is the trust model: a certificate hash must be distributed out of band.

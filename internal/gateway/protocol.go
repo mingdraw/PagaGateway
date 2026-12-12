@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -19,18 +20,19 @@ import (
 const (
 	MaxFrame              = 8192
 	handshakeTimeout      = 15 * time.Second
-	relayBufferSize       = 64 * 1024
 	relayHalfCloseTimeout = 30 * time.Second
 )
 
-var relayBufPool = sync.Pool{
-	New: func() any {
-		buf := make([]byte, relayBufferSize)
+func relayBuffers(size int) sync.Pool {
+	return sync.Pool{New: func() any {
+		buf := make([]byte, size)
 		return &buf
-	},
+	}}
 }
 
 var (
+	tcpBuffers          = relayBuffers(64 << 10)
+	tlsBuffers          = relayBuffers(16 << 10) // TLS reads deliver at most one plaintext record.
 	errInvalidFrameSize = errors.New("invalid frame size")
 	errInvalidPageFrame = errors.New("invalid Page v1 frame")
 	errInvalidFrame     = errors.New("invalid frame")
@@ -89,16 +91,11 @@ func WriteMessage(w io.Writer, m Message) error {
 	return err
 }
 
-func randomID() string {
+// RandomID returns 256 bits of randomness encoded for Page and local management.
+func RandomID() string {
 	var data [32]byte
-	if _, err := rand.Read(data[:]); err != nil {
-		panic("operating system random source unavailable")
-	}
+	rand.Read(data[:])
 	return hex.EncodeToString(data[:])
-}
-
-func equalToken(a, b string) bool {
-	return matchesToken(a, sha256.Sum256([]byte(b)))
 }
 
 func matchesToken(token string, digest [sha256.Size]byte) bool {
@@ -134,48 +131,51 @@ func relay(a, b net.Conn) {
 
 func relayWithHalfCloseTimeout(a, b net.Conn, idle time.Duration) {
 	var halfClosed atomic.Bool
-	refreshInterval := max(time.Millisecond, idle/4)
+	refresh := func(src, dst net.Conn) {
+		deadline := time.Now().Add(idle)
+		_ = src.SetReadDeadline(deadline)
+		_ = dst.SetWriteDeadline(deadline)
+	}
+	abort := func() { _ = a.Close(); _ = b.Close() }
 	copyOne := func(dst, src net.Conn) {
-		bufPtr := relayBufPool.Get().(*[]byte)
-		defer relayBufPool.Put(bufPtr)
+		pool := &tcpBuffers
+		if _, ok := src.(*tls.Conn); ok {
+			pool = &tlsBuffers
+		}
+		bufPtr := pool.Get().(*[]byte)
+		defer pool.Put(bufPtr)
 		buf := *bufPtr
-		var lastRefresh time.Time
 		for {
-			n, rerr := src.Read(buf)
+			n, err := src.Read(buf)
 			if n > 0 {
-				if idle > 0 && halfClosed.Load() {
-					now := time.Now()
-					if lastRefresh.IsZero() || now.Sub(lastRefresh) >= refreshInterval {
-						deadline := now.Add(idle)
-						_ = src.SetReadDeadline(deadline)
-						_ = dst.SetWriteDeadline(deadline)
-						lastRefresh = now
-					}
+				if halfClosed.Load() {
+					refresh(src, dst)
 				}
-				if err := writeFull(dst, buf[:n]); err != nil {
-					_ = a.Close()
-					_ = b.Close()
-					return
+				for off := 0; off < n; {
+					written, werr := dst.Write(buf[off:n])
+					if werr != nil || written == 0 {
+						abort()
+						return
+					}
+					off += written
 				}
 			}
-			if rerr != nil {
-				if errors.Is(rerr, io.EOF) {
-					if c, ok := dst.(interface{ CloseWrite() error }); ok {
-						_ = c.CloseWrite()
-					} else {
-						_ = dst.Close()
-					}
-					if idle > 0 && !halfClosed.Swap(true) {
-						deadline := time.Now().Add(idle)
-						_ = dst.SetReadDeadline(deadline)
-						_ = src.SetWriteDeadline(deadline)
-					}
-					return
-				}
-				_ = a.Close()
-				_ = b.Close()
+			if err == nil {
+				continue
+			}
+			if !errors.Is(err, io.EOF) {
+				abort()
 				return
 			}
+			if c, ok := dst.(interface{ CloseWrite() error }); ok {
+				_ = c.CloseWrite()
+			} else {
+				_ = dst.Close()
+			}
+			if idle > 0 && !halfClosed.Swap(true) {
+				refresh(dst, src)
+			}
+			return
 		}
 	}
 	done := make(chan struct{})
@@ -185,20 +185,4 @@ func relayWithHalfCloseTimeout(a, b net.Conn, idle time.Duration) {
 	}()
 	copyOne(b, a)
 	<-done
-}
-
-func writeFull(w io.Writer, data []byte) error {
-	for len(data) > 0 {
-		n, err := w.Write(data)
-		if n > 0 {
-			data = data[n:]
-		}
-		if err != nil {
-			return err
-		}
-		if n == 0 {
-			return io.ErrShortWrite
-		}
-	}
-	return nil
 }
