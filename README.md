@@ -13,10 +13,10 @@
 flowchart LR
   A[PagaShell 本机] -->|TLS / TCP| S[PagaGateway Server 中转]
   C[PagaGateway Client 内网跳板] -->|主动连接 TLS / TCP| S
-  C -->|内网 TCP| T[SSH / SFTP / RDP 目标服务]
+  C -->|内网 TCP 或可选 UDP| T[内网目标服务]
 ```
 
-适合本机与目标网络不互通、双方都能访问一台中转机的场景。没有共同可达的 Server 时不能建立通道。借鉴 [frp](https://github.com/fatedier/frp) 的反向连接和工作连接思路，使用独立的 **Page v1** 协议，不兼容 frps/frpc 的线协议与配置。当前只提供 TCP。
+适合本机与目标网络不互通、双方都能访问一台中转机的场景。没有共同可达的 Server 时不能建立通道。借鉴 [frp](https://github.com/fatedier/frp) 的反向连接和工作连接思路，使用独立的 **Page v1** 协议，不兼容 frps/frpc 的线协议与配置。默认转发 TCP。PagaShell 虚拟网卡还可通过 Page 转发指定目标的 UDP，Server 无需开放 UDP 端口。
 
 ## 快速部署
 
@@ -94,7 +94,13 @@ cp examples/server.json server.json
 - 域名后缀通配：使用 `*.域名:端口`，例如 `*.internal:443`、`*.corp.example.com:8000-8099`（仅匹配子域名，不支持中间通配符）。
 - 端口通配与范围：支持单个端口、范围 `起始-结束` 或 `*`（例如 `127.0.0.1:*`、`*:443`、`10.0.0.0/8:8000-8080`；端口 `0` 始终拒绝）。
 
-修改后重启 Client。SSH 本地端口转发还受目标 SSH 服务自身的权限控制。
+若需要虚拟网卡把命中规则的 UDP 交给 Page，请同时升级 PagaShell、Server 和 Client，在 Client 配置中单独指定 `allowed_udp_targets`。它使用与 `allowed_targets` 相同的规则语法。省略或留空会关闭 UDP，即使 TCP 配置了 `"*"` 也不会放行 UDP。例如只允许访问一个内网服务的 UDP 443 端口，可在现有 Client 配置中加入以下字段。
+
+```json
+"allowed_udp_targets": ["media.internal:443"]
+```
+
+修改后重启 Client。每个 UDP 会话只访问一个目标，双向均空闲 90 秒后回收。拒绝或不支持 UDP 时不会回退直连。SSH 本地端口转发还受目标 SSH 服务自身的权限控制。
 
 ### 3. PagaShell 新建 Page 网关
 
@@ -247,8 +253,8 @@ Windows PowerShell 使用 `.\pagagateway.exe server clients`，参数相同。�
 
 - 配置证书和指纹时，两条到 Server 的链路均使用 TLS 1.3，先验证整张证书 DER 的 SHA-256 固定指纹再发送令牌。无证书模式使用未加密 TCP，令牌和流量可能被窃取或篡改，Server 身份不获验证。
 - TLS 模式的固定指纹替代 CA、域名和有效期校验，须通过可信渠道核对。证书替换后同步更新 Client 与 PagaShell，过期也不会自动换证。私钥仅保留在 Server。
-- Server 是受信任的节点，能看到 Client ID、目标地址和加密的 SSH/RDP 字节流。普通 TCP 自身的明文在中转节点可见；Page 不额外提供端到端内容加密。
-- Server 默认连接额度为 1024：一个在线 Client 占一个控制槽，每条活动或待配对隧道占两个槽。Server 另有最多 128 个短期首帧连接槽，用来认证、接收已预留的工作连接和返回繁忙；首帧槽耗尽时会直接关闭尚未认证的新连接。Client 默认最多 128 条目标通道。帧最大 8 KiB，目标拨号最多 10 秒，访问首帧与配对共用至多 15 秒的预算。
+- Server 是受信任的节点，能看到 Client ID、目标地址和加密的 SSH/RDP 字节流。应用层未加密的 TCP 或 UDP 内容在中转节点可见。Page 不额外提供端到端内容加密。
+- Server 默认连接额度为 1024，一个在线 Client 占一个控制槽，每条活动或待配对隧道占两个槽。Server 另有最多 128 个短期首帧连接槽，用来认证、接收已预留的工作连接和返回繁忙。首帧槽耗尽时会直接关闭尚未认证的新连接。Client 默认最多 128 条目标通道。JSON 控制帧最大 8 KiB，单个 UDP 载荷最大 65507 字节。目标拨号最多 10 秒，访问首帧与配对共用至多 15 秒的预算。
 - 令牌不写日志或错误响应，Client 再次检查目标允许列表。错误、离线或拒绝转发时不回退直连。
 
 ## 构建、验证与发布

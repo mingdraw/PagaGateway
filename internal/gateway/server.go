@@ -22,13 +22,13 @@ type livenessProbe struct {
 }
 
 type agent struct {
-	conn                     net.Conn
-	writer                   *controlWriter
-	ctx                      context.Context
-	cancel                   context.CancelFunc
-	dialFeedback, serverPing bool
-	maxTunnels               int
-	version, address         string
+	conn                          net.Conn
+	writer                        *controlWriter
+	ctx                           context.Context
+	cancel                        context.CancelFunc
+	dialFeedback, serverPing, udp bool
+	maxTunnels                    int
+	version, address              string
 
 	// Protected by Server.mu. The writer is published when online becomes true.
 	online                       bool
@@ -44,6 +44,7 @@ type work struct {
 
 type pending struct {
 	agent    *agent
+	udp      bool
 	deadline time.Time
 	ready    chan work
 	closed   chan struct{}
@@ -246,7 +247,7 @@ func (s *Server) handle(c net.Conn, admitted func()) {
 	}
 	// Negotiated work streams only receive target bytes, even on rejection.
 	rejectFrame := func(code string) {
-		if m.Kind != "work" || !m.DialFeedback {
+		if (m.Kind != "work" && m.Kind != "workUdp") || !m.DialFeedback {
 			reject(c, code)
 		}
 	}
@@ -257,7 +258,7 @@ func (s *Server) handle(c net.Conn, admitted func()) {
 	}
 	info := &s.clients[route.index]
 	switch m.Kind {
-	case "register", "work":
+	case "register", "work", "workUdp":
 		if !matchesToken(m.Token, route.clientToken) {
 			rejectFrame("unauthorized")
 			return
@@ -267,7 +268,10 @@ func (s *Server) handle(c net.Conn, admitted func()) {
 			return
 		}
 		s.mu.Lock()
-		p := s.claimPendingLocked(m.ID, s.agents[m.ClientID])
+		var p *pending
+		if req := s.pending[m.ID]; req != nil && req.udp == (m.Kind == "workUdp") {
+			p = s.claimPendingLocked(m.ID, s.agents[m.ClientID])
+		}
 		s.mu.Unlock()
 		if p == nil {
 			rejectFrame("unknownRequest")
@@ -276,7 +280,7 @@ func (s *Server) handle(c net.Conn, admitted func()) {
 		admitted()
 		p.ready <- work{conn: c, error: m.Error}
 		<-p.closed
-	case "open":
+	case "open", "openUdp":
 		switch {
 		case !matchesToken(m.Token, route.accessToken):
 			reject(c, "unauthorized")
@@ -354,7 +358,7 @@ func (s *Server) register(c net.Conn, m Message, info *ClientInfo, deadline time
 	a := &agent{
 		conn: c, ctx: ctx, cancel: cancel,
 		address: c.RemoteAddr().String(), maxTunnels: limit,
-		dialFeedback: m.DialFeedback, serverPing: m.ServerPing,
+		dialFeedback: m.DialFeedback, serverPing: m.ServerPing, udp: m.UDP && m.DialFeedback,
 		version: cleanClientVersion(m.ClientVersion),
 	}
 	if a.version == "" {
@@ -376,7 +380,7 @@ func (s *Server) register(c net.Conn, m Message, info *ClientInfo, deadline time
 		}
 		s.mu.Unlock()
 	}()
-	if WriteMessage(c, Message{Kind: "registered", DialFeedback: a.dialFeedback, ServerPing: a.serverPing}) != nil {
+	if WriteMessage(c, Message{Kind: "registered", DialFeedback: a.dialFeedback, ServerPing: a.serverPing, UDP: a.udp}) != nil {
 		return
 	}
 	a.writer = newControlWriter(ctx, c, nil, func(error) { cancel(); _ = c.Close() })
@@ -460,19 +464,22 @@ func (s *Server) open(c net.Conn, m Message, info *ClientInfo, deadline time.Tim
 		return
 	}
 	pairDeadline := deadline.Add(-min(100*time.Millisecond, remaining/10))
+	udp := m.Kind == "openUdp"
 	s.mu.Lock()
 	a := s.agents[m.ClientID]
 	code := ""
 	switch {
 	case a == nil || !a.online || a.ctx.Err() != nil:
 		code = "clientOffline"
+	case udp && !a.udp:
+		code = "udpUnavailable"
 	case a.maxTunnels > 0 && a.active+a.pending >= a.maxTunnels:
 		code = "clientBusy"
 	case s.tunnels >= (s.config.MaxConnections-len(s.agents))/2:
 		code = "gatewayBusy"
 	}
 	if code != "" {
-		if code != "clientOffline" {
+		if code == "clientBusy" || code == "gatewayBusy" {
 			info.BusyRejects++
 		}
 		s.mu.Unlock()
@@ -480,7 +487,7 @@ func (s *Server) open(c net.Conn, m Message, info *ClientInfo, deadline time.Tim
 		return
 	}
 	id := RandomID()
-	p := &pending{agent: a, deadline: pairDeadline, ready: make(chan work, 1), closed: make(chan struct{})}
+	p := &pending{agent: a, udp: udp, deadline: pairDeadline, ready: make(chan work, 1), closed: make(chan struct{})}
 	a.pending++
 	s.tunnels++
 	s.pending[id] = p
@@ -500,7 +507,11 @@ func (s *Server) open(c net.Conn, m Message, info *ClientInfo, deadline time.Tim
 		}
 		s.mu.Unlock()
 	}()
-	w := p.pair(Message{Kind: "dial", ID: id, Host: m.Host, Port: m.Port})
+	dial, ready := "dial", "ready"
+	if udp {
+		dial, ready = "dialUdp", "readyUdp"
+	}
+	w := p.pair(Message{Kind: dial, ID: id, Host: m.Host, Port: m.Port})
 	if w.error != "" {
 		if w.error == "clientBusy" {
 			s.mu.Lock()
@@ -514,7 +525,7 @@ func (s *Server) open(c net.Conn, m Message, info *ClientInfo, deadline time.Tim
 		reject(c, "clientOffline")
 		return
 	}
-	if WriteMessage(c, Message{Kind: "ready"}) != nil {
+	if WriteMessage(c, Message{Kind: ready}) != nil {
 		return
 	}
 	s.mu.Lock()

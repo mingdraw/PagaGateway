@@ -19,6 +19,7 @@ type Client struct {
 	config ClientConfig
 	tls    *tls.Config
 	*targetACL
+	udpACL     *targetACL
 	serverIsIP bool
 
 	dnsMu          sync.Mutex
@@ -43,6 +44,14 @@ func NewClient(c ClientConfig) (*Client, error) {
 		return nil, err
 	}
 	c.Allow = nil // Only the immutable index is needed after startup.
+	var udpACL *targetACL
+	if len(c.AllowUDP) != 0 {
+		udpACL, err = compileTargetACL(c.AllowUDP)
+		if err != nil {
+			return nil, errors.New("invalid allowed_udp_targets rule")
+		}
+		c.AllowUDP = nil
+	}
 	if c.MaxTunnels == 0 {
 		c.MaxTunnels = 128
 	}
@@ -67,7 +76,7 @@ func NewClient(c ClientConfig) (*Client, error) {
 		t.ClientSessionCache = tls.NewLRUClientSessionCache(1)
 	}
 	return &Client{
-		config: c, tls: t, targetACL: acl, serverIsIP: serverIsIP,
+		config: c, tls: t, targetACL: acl, udpACL: udpACL, serverIsIP: serverIsIP,
 		status: ClientStatus{State: ClientConnecting, MaxTunnels: c.MaxTunnels},
 	}, nil
 }
@@ -174,6 +183,7 @@ func (c *Client) runOnce(parent context.Context) error {
 		Kind: "register", ClientID: c.config.ID, Token: c.config.Token,
 		ClientVersion: cleanClientVersion(c.config.BuildVersion),
 		MaxTunnels:    c.config.MaxTunnels, DialFeedback: true, ServerPing: true,
+		UDP: c.udpACL != nil,
 	}
 	err = WriteMessage(conn, registration)
 	if errors.Is(err, errInvalidFrame) && registration.ClientVersion != "" {
@@ -194,6 +204,7 @@ func (c *Client) runOnce(parent context.Context) error {
 	if m.Kind != "registered" {
 		return errors.New("注册失败：Server 返回了意外的注册响应")
 	}
+	udp := registration.UDP && m.UDP && m.DialFeedback
 	_ = conn.SetWriteDeadline(time.Time{})
 	c.setStatus(ClientStatus{State: ClientConnected})
 	log.Print("Page client registered")
@@ -226,7 +237,7 @@ func (c *Client) runOnce(parent context.Context) error {
 				return errors.New("控制连接中断：响应探活失败")
 			}
 			continue
-		case m.Kind != "dial" || len(m.ID) != 64:
+		case (m.Kind != "dial" && !(udp && m.Kind == "dialUdp")) || len(m.ID) != 64:
 			return errors.New("控制连接中断：Server 返回了无效的控制消息")
 		}
 		select {
@@ -267,15 +278,19 @@ func (c *Client) work(ctx context.Context, m Message, feedback func(string, stri
 	// Check ACL and dial the target before opening a work socket. Slow targets
 	// cannot hold unauthenticated connections in the Server's intake pool.
 	reply := Message{Kind: "work", ClientID: c.config.ID, Token: c.config.Token, ID: m.ID, DialFeedback: feedback != nil}
+	network, acl := "tcp", c.targetACL
+	if m.Kind == "dialUdp" {
+		network, acl, reply.Kind = "udp", c.udpACL, "workUdp"
+	}
 	var target net.Conn
-	if !c.allowed(m.Host, m.Port) {
+	if acl == nil || !acl.allowed(m.Host, m.Port) {
 		reply.Error = "targetDenied"
 		fail(reply.Error, errors.New("Client 未允许此目标地址和端口"))
 	} else {
 		started := time.Now()
 		dialer := net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 		var err error
-		target, err = dialer.DialContext(setup, "tcp", net.JoinHostPort(m.Host, strconv.Itoa(int(m.Port))))
+		target, err = dialer.DialContext(setup, network, net.JoinHostPort(m.Host, strconv.Itoa(int(m.Port))))
 		c.recordDialDuration(false, time.Since(started))
 		if err != nil {
 			reply.Error = "targetUnavailable"
@@ -318,6 +333,10 @@ func (c *Client) work(ctx context.Context, m Message, feedback func(string, stri
 	_ = conn.SetWriteDeadline(time.Time{})
 	active = true
 	c.changeTunnelCounts(-1, 1)
-	// No response frame on work streams; the next byte belongs to the target.
+	// Work streams start immediately after pairing, without a JSON reply.
+	if network == "udp" {
+		relayUDP(conn, target.(*net.UDPConn), 90*time.Second)
+		return
+	}
 	relay(conn, target)
 }

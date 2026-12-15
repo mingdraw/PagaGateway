@@ -98,7 +98,12 @@ func (f *fixture) startClient(t testing.TB, allowed []string) {
 
 func (f *fixture) startClientWithLimit(t testing.TB, allowed []string, limit int) {
 	t.Helper()
-	client, err := NewClient(ClientConfig{Server: f.address, Fingerprint: f.fingerprint, ID: "office", Token: testClientToken, Allow: allowed, MaxTunnels: limit})
+	f.startClientWithACL(t, allowed, nil, limit)
+}
+
+func (f *fixture) startClientWithACL(t testing.TB, allowed, udp []string, limit int) {
+	t.Helper()
+	client, err := NewClient(ClientConfig{Server: f.address, Fingerprint: f.fingerprint, ID: "office", Token: testClientToken, Allow: allowed, AllowUDP: udp, MaxTunnels: limit})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -565,6 +570,11 @@ func TestLegacyClientNeverReceivesServerPing(t *testing.T) {
 
 	// Legacy Client must still receive normal dial messages (not unexpected ping).
 	address := target(t, false)
+	udp := openMessage(address)
+	udp.Kind = "openUdp"
+	if _, reply := f.request(t, udp); reply.Error != "udpUnavailable" {
+		t.Fatal("legacy Client received a UDP request")
+	}
 	access := sendFixtureMessage(t, f.address, openMessage(address))
 	dial := readFixtureMessage(t, legacy, "dial")
 	work := sendFixtureMessage(t, f.address, Message{
@@ -674,7 +684,7 @@ func TestNewClientWorksWithLegacyServer(t *testing.T) {
 	}()
 
 	client, err := NewClient(ClientConfig{
-		Server: ln.Addr().String(), ID: "office", Token: testClientToken, Allow: []string{address},
+		Server: ln.Addr().String(), ID: "office", Token: testClientToken, Allow: []string{address}, AllowUDP: []string{address},
 	})
 	if err != nil {
 		t.Fatal(err)

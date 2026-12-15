@@ -1,4 +1,4 @@
-// Package gateway implements the Page v1 reverse TCP relay used by PagaShell.
+// Package gateway implements the Page v1 reverse relay used by PagaShell.
 package gateway
 
 import (
@@ -38,7 +38,7 @@ var (
 	errInvalidFrame     = errors.New("invalid frame")
 )
 
-// Message is length-prefixed JSON. After ready, the connection carries raw TCP.
+// After ready the stream carries TCP bytes, after readyUdp it carries datagrams.
 type Message struct {
 	Version       int    `json:"version"`
 	Kind          string `json:"kind"`
@@ -52,6 +52,7 @@ type Message struct {
 	MaxTunnels    int    `json:"max_tunnels,omitempty"`
 	DialFeedback  bool   `json:"dial_feedback,omitempty"`
 	ServerPing    bool   `json:"server_ping,omitempty"`
+	UDP           bool   `json:"udp,omitempty"`
 	TimeoutMS     int64  `json:"timeout_ms,omitempty"`
 }
 

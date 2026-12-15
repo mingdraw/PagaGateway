@@ -40,6 +40,7 @@ type ClientConfig struct {
 	ID           string   `json:"id"`
 	Token        string   `json:"token"`
 	Allow        []string `json:"allowed_targets"`
+	AllowUDP     []string `json:"allowed_udp_targets,omitempty"`
 	MaxTunnels   int      `json:"max_tunnels"`
 	BuildVersion string   `json:"-"` // set by the running executable
 }

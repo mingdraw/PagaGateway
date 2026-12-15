@@ -1,4 +1,4 @@
-# Page v1 TCP 协议
+# Page v1 协议
 
 PagaShell 与 PagaGateway 共用的独立协议，不复用 frp 消息格式。
 
@@ -12,9 +12,11 @@ Server 同时配置 `cert_file`、`key_file` 时使用 TLS 1.3；客户端配置
 
 | 首帧 kind | 字段 | 验证与结果 |
 |---|---|---|
-| `register` | `client_id`, `token`，可选 `max_tunnels`、`dial_feedback`、`server_ping`、`client_version` | route 注册令牌；返回 `registered`，保持控制连接 |
+| `register` | `client_id`, `token`，可选 `max_tunnels`、`dial_feedback`、`server_ping`、`client_version`、`udp` | 使用 route 注册令牌，返回 `registered` 并保持控制连接 |
 | `open` | `client_id`, `token`, `host`, `port`，可选 `timeout_ms` | route 访问令牌；等待回连，成功返回 `ready` |
 | `work` | `client_id`, `token`, `id`, 可选 `error` | route 注册令牌及当前控制会话的一次性 ID；不回响应帧 |
+| `openUdp` | 同 `open` | 使用 route 访问令牌，协商并配对成功后返回 `readyUdp` |
+| `workUdp` | 同 `work`，带 `dial_feedback: true` | 仅匹配当前会话的 UDP 请求 ID，不回响应帧 |
 
 注册成功后 Client 每 10 秒发 `ping`，Server 回 `pong`，两侧读超时 35 秒。Server 对每个访问请求生成 32 个随机字节的十六进制 `id`，关联当前控制会话，通过控制连接发：
 
@@ -43,8 +45,16 @@ Client 检查目标允许列表（`allowed_targets` 包含 `"*"` 时允许任意
 {"version":1,"kind":"ready"}
 ```
 
+### 可选的 UDP 转发
+
+Client 仅在配置非空 `allowed_udp_targets` 时随 `register` 发送 `udp: true`。只有双方通过 `register` 和 `registered` 确认 `udp: true` 与 `dial_feedback: true` 后，Server 才会在控制连接上发送 `dialUdp`。旧版 Client 继续使用原 TCP 流程。
+
+访问端发送 `openUdp`，Server 复用 TCP 请求的令牌校验、并发额度、配对期限和一次性 ID。Client 收到 `dialUdp` 后单独检查 UDP 允许列表，建立固定目标的 UDP 套接字，通过新的工作连接发送 `workUdp`。连接失败或拒绝目标时使用 `dialFailed`。访问端只接受 `readyUdp`，TCP 与 UDP 请求不能交叉配对。旧 Server 可能返回 `invalidKind`，没有协商 UDP 的在线 Client 对应 `udpUnavailable`。访问端不会改用 TCP 或本地直连。
+
+从 `readyUdp` 起，两个方向每个数据报都用 2 字节大端无符号长度加原始载荷表示，允许 0 到 65507 字节。首部与载荷可能跨多次读取，也可能连续到达。帧中没有目标地址。Server 以字节流转发，Client 按报文边界收发。连续 90 秒两个方向都没有数据时，Client 回收该会话。原有 Server 端口和工作连接仍使用 TCP 或 TLS。
+
 ## 错误与关闭
 
 错误帧 `{"version":1,"kind":"error","error":"code"}`，随后关闭。访问端可收到 `unauthorized`、`clientOffline`、`invalidTarget`、`gatewayBusy`、`clientBusy`、`workUnavailable`、`targetDenied`、`targetUnavailable`、`targetTimeout`；注册还可能收到 `clientAlreadyOnline` 或 `gatewayBusy`；旧工作连接仍可收到 `unknownRequest`。不返回令牌、目标系统错误或任意 Client 错误字符串。
 
-Server 对每条待配对访问同时计入访问连接和预留工作连接，总预算最多 15 秒，包含首帧和配对，超时释放预留。控制连接消失时关闭其在途及已配对连接。数据 EOF 保留半关闭，反向数据可排空，并在反向连续空闲 30 秒无进展时回收半关闭连接；读写错误关闭两端。进程停止清理连接。重新注册不延续原 SSH/RDP 状态。
+Server 对每条待配对访问同时计入访问连接和预留工作连接，总预算最多 15 秒，包含首帧和配对，超时释放预留。控制连接消失时关闭其在途及已配对连接。TCP 数据 EOF 保留半关闭，反向数据可排空，并在反向连续空闲 30 秒无进展时回收半关闭连接。UDP 转发在工作流结束或收到非法长度时关闭套接字。读写错误关闭两端。进程停止清理连接。重新注册不延续原 SSH/RDP 状态。

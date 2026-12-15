@@ -59,10 +59,11 @@ func (w *controlWriter) loop(ctx context.Context, conn net.Conn, heartbeat <-cha
 
 func (r *controlRequest) write(conn net.Conn) error {
 	remaining := time.Until(r.deadline)
-	if remaining <= 0 || (r.msg.Kind == "dial" && remaining < minDialBudget) {
+	dial := r.msg.Kind == "dial" || r.msg.Kind == "dialUdp"
+	if remaining <= 0 || (dial && remaining < minDialBudget) {
 		return nil // The owner has a pairing deadline. Never send a stale request.
 	}
-	if r.msg.Kind == "dial" && r.msg.TimeoutMS > 0 {
+	if dial && r.msg.TimeoutMS > 0 {
 		r.msg.TimeoutMS = remaining.Milliseconds()
 	}
 	if err := conn.SetWriteDeadline(r.deadline); err != nil {
