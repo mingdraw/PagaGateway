@@ -7,7 +7,7 @@ on:
       tag:
         description: Existing version tag to build and publish
         required: true
-        default: v0.1.0
+        default: v0.1.5
 permissions:
   contents: write
 concurrency:
@@ -15,6 +15,7 @@ concurrency:
   cancel-in-progress: false
 env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  NOTES_PATH: .github/releases/${{ inputs.tag || github.ref_name }}.md
 jobs:
   release:
     runs-on: ubuntu-latest
@@ -37,7 +38,8 @@ jobs:
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           name: ${{ env.RELEASE_TAG }}
-          generate_release_notes: true
+          body_path: ${{ hashFiles(env.NOTES_PATH) && env.NOTES_PATH || '' }}
+          generate_release_notes: ${{ hashFiles(env.NOTES_PATH) == '' }}
           fail_on_unmatched_files: true
           files: |
             dist/*.tar.gz
