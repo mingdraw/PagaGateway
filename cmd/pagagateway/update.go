@@ -93,8 +93,19 @@ func latestRelease(ctx context.Context, c *http.Client) (githubRelease, error) {
 	return release, nil
 }
 
+// Windows may defer looking up a path's file ID until os.SameFile is
+// called. Capture it from the open file before a concurrent replacement.
+func installedProgramInfo(path string) (os.FileInfo, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return f.Stat()
+}
+
 func updateProgram(ctx context.Context, c *http.Client, path, current string, check bool, out io.Writer) error {
-	original, err := os.Stat(path)
+	original, err := installedProgramInfo(path)
 	if err != nil {
 		return err
 	}

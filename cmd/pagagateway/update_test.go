@@ -238,14 +238,14 @@ func TestUpdateActivationFailures(t *testing.T) {
 	if b, _ := os.ReadFile(path); string(b) != "original" {
 		t.Fatal("rollback lost the original")
 	}
-	old, err := os.Stat(path)
+	old, err := installedProgramInfo(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Rename(path, filepath.Join(dir, "old")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, []byte("another update"), 0755); err != nil {
+	if err := os.WriteFile(path, []byte("replaced"), 0751); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(missing, []byte("candidate"), 0755); err != nil {
@@ -254,7 +254,7 @@ func TestUpdateActivationFailures(t *testing.T) {
 	if err := replaceProgram(path, missing, old, io.Discard); err == nil {
 		t.Fatal("overwrote concurrent update")
 	}
-	if b, _ := os.ReadFile(path); string(b) != "another update" {
+	if b, _ := os.ReadFile(path); string(b) != "replaced" {
 		t.Fatal("lost concurrent update")
 	}
 }
@@ -268,7 +268,7 @@ func TestUpdateRunningImage(t *testing.T) {
 	}
 	const marker = "PAGAGATEWAY_TEST_IMAGE"
 	if path := os.Getenv(marker); path != "" {
-		original, err := os.Stat(self)
+		original, err := installedProgramInfo(self)
 		if err != nil || filepath.Base(self) != "running-test.exe" {
 			t.Fatal("expected a disposable copy of the test executable")
 		}
