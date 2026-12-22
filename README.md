@@ -40,6 +40,20 @@ go build -trimpath -o pagagateway ./cmd/pagagateway
 
 也支持 `-h`、`--help`，例如 `./pagagateway server --help`、`./pagagateway client start -h`；不带参数运行时显示总览帮助。帮助命令无需配置文件或已启动的服务。
 
+### 检查与更新
+
+在部署 Server 或 Client 的机器上执行。Windows PowerShell 将 `./pagagateway` 换成 `.\pagagateway.exe`。
+
+```sh
+./pagagateway update --check   # 只查看当前版本和最新稳定版
+./pagagateway update           # 有新版才下载、校验并替换当前程序
+./pagagateway version
+```
+
+首次使用请从 [GitHub Releases](https://github.com/mingdraw/PagaGateway/releases/latest) 安装包含 `update` 的版本。更新只在显式运行命令时访问 GitHub。程序按当前系统和架构选择稳定版，核对下载地址、字节数和 SHA-256，并试运行新程序的 `version` 命令。已是相同或更高版本时不会下载。没有版本号的 `dev` 构建可用 `--check` 查看线上版本，安装请用发布版或通过 `-ldflags "-X main.version=vX.Y.Z"` 标明实际版本。
+
+更新需要安装目录写权限，只替换当前可执行文件，不改动配置、证书和实例状态。已有连接继续使用旧进程。请在维护窗口重启对应的 `server` 或 `client` 实例，后台实例可用 `./pagagateway server restart` 或 `./pagagateway client restart`，多实例用 `-pidfile` 指定。Windows 若提示旧程序仍在使用，等旧进程退出后再清理提示中的备份。
+
 ### 1. 中转机器运行 Server
 
 ```sh

@@ -25,6 +25,8 @@ func TestCommandArguments(t *testing.T) {
 		{[]string{"server", "restart", "-log", "server.log"}, "-log requires start"},
 		{[]string{"client", "restart", "-json"}, "-json requires server clients"},
 		{[]string{"help", "unknown"}, "unknown help topic"},
+		{[]string{"update", "--unknown"}, "update [--check]"},
+		{[]string{"update", "--check", "more"}, "update [--check]"},
 		{[]string{"server", "help", "unexpected"}, "unexpected positional arguments"},
 		{[]string{"client", "help", "unexpected"}, "unexpected positional arguments"},
 	} {

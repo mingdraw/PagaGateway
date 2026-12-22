@@ -23,8 +23,9 @@ func writeHelp(output io.Writer, topic string) error {
   server       中转服务端，提供前台运行和后台管理命令
   client       内网跳板客户端，提供前台运行和后台管理命令
   certificate  生成 Server 证书、私钥并显示 SHA-256 指纹
+  update       从 GitHub Releases 更新程序，--check 仅检查
   version      显示版本
-  help         显示帮助，可指定 server、client 或 certificate
+  help         显示帮助，可指定 server、client、certificate 或 update
 
 服务管理命令:
   run          前台运行，日志输出到终端
@@ -42,12 +43,22 @@ func writeHelp(output io.Writer, topic string) error {
   pagagateway server help
   pagagateway client help
   pagagateway certificate -host relay.example.com
+  pagagateway update --check
 
 run/start 需要 -config；status/stop/restart 自动沿用 start 的配置。
 使用 -h 或 --help 也可查看帮助。
 `
 	case "server", "client":
 		text = roleHelp(topic)
+	case "update":
+		text = `PagaGateway update - 从 GitHub Releases 更新当前程序
+
+  pagagateway update --check  查看本机版本和最新稳定版，不下载或安装
+  pagagateway update          下载并校验适用于本机的新版本，替换当前程序
+
+仅更新当前可执行文件，需要安装目录写权限。不会修改配置、证书或中断正在运行的隧道。
+已启动的 Server 和 Client 在下次重启时使用新版。
+`
 	case "certificate":
 		text = `PagaGateway certificate - 生成 Server 证书
 

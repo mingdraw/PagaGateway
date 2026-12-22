@@ -79,6 +79,8 @@ func TestBackgroundCommands(t *testing.T) {
 		{[]string{"client", "help"}, "pagagateway client restart"},
 		{[]string{"help", "server"}, "server.log"},
 		{[]string{"help", "client"}, "client.log"},
+		{[]string{"help", "update"}, "pagagateway update --check"},
+		{[]string{"update", "--help"}, "GitHub Releases"},
 		{[]string{"server", "--help"}, "pagagateway server restart"},
 		{[]string{"client", "-h"}, "pagagateway client restart"},
 		{[]string{"server", "run", "-h"}, "server.log"},

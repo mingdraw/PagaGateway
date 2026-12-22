@@ -53,6 +53,9 @@ func run(args []string) error {
 		fmt.Println(version)
 		return nil
 	}
+	if args[0] == "update" {
+		return update(args[1:])
+	}
 	// Re-exec entry point; the instance identifier is not an authentication token.
 	if args[0] == "_background" {
 		if len(args) != 6 || (args[1] != "server" && args[1] != "client") {
