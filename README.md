@@ -1,5 +1,7 @@
 # PagaGateway
 
+[下载最新版](https://github.com/mingdraw/PagaGateway/releases/latest) · [更新记录](CHANGELOG.md)
+
 [PagaShell](https://github.com/mingdraw/PagaShell) 的 **Page 自定义网关**，Go 标准库实现。一个可执行文件包含 Server 与 Client，支持 Linux / macOS / Windows 的 amd64、arm64。
 
 ## 与 PagaShell 的关系
@@ -278,10 +280,12 @@ Windows PowerShell 使用 `.\pagagateway.exe server clients`，参数相同。�
 ```sh
 go vet ./...
 go test -race ./...
-bash scripts/build-release.sh v0.1.0
+bash scripts/build-release.sh v0.1.6
 ```
 
-脚本输出 `dist/` 下六个平台包（Linux/macOS tar.gz、Windows zip）和 SHA-256 校验文件，`CGO_ENABLED=0`，运行无需 Go。CI 在三种系统上测试；推送 `v*` tag 后工作流创建 GitHub Release。提供脚本不代表版本已经发布。
+脚本在 `dist/` 下生成六个平台包（Linux/macOS tar.gz、Windows zip）和 SHA-256 校验文件，`CGO_ENABLED=0`，运行无需 Go。CI 在三种系统上测试。
+
+发布前在 [CHANGELOG.md](CHANGELOG.md) 顶部添加对应版本的二级标题（如 `## 0.1.6`），小节使用三级标题。推送 `v0.1.6` 这样的版本标签后，GitHub Actions 会将该版本的内容用作 Release 说明，并把完整更新记录放入各平台压缩包。
 
 回环测试覆盖直接配置的短令牌、超过 256 字节的令牌配置、TLS 指纹、双令牌隔离、精确目标列表和 `"*"` 全放行、离线状态、重复 ID、伪造工作连接、16 路并发、约 1.2 MB 二进制传输、TCP 半关闭、控制断线清理及重连。CLI 测试构建真实程序并验证后台启动/状态/停止/重启、两种角色无需配置参数的管理、自定义路径与跨目录重启、配置修改生效、错误配置保留原进程、多实例选择、旧实例凭据失效、父命令退出后的转发、并发启动去重、配置及端口错误、异常退出恢复与日志不泄漏令牌；Linux/macOS 前台测试覆盖 Server/Client 的显式 `run` 与省略动作两种命令、日志捕获、SIGTERM/Ctrl+C 正常退出及端口释放。客户端列表测试覆盖无配置参数的自动定位、自定义配置名和状态文件、跨目录查询、使用已加载的配置、多个实例的选择提示、失效记录过滤、未启动提示、在线与离线切换、来源地址、上线与心跳时间、重连后的时间重置、表格与 JSON 输出、管理认证和实例身份校验。PagaShell 中还提供启动真实 Go Server/Client 的 Rust 集成测试：
 

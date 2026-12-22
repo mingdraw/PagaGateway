@@ -18,7 +18,7 @@ for platform in linux darwin windows; do
     if [[ "$platform" == windows ]]; then extension='.exe'; fi
     CGO_ENABLED=0 GOOS="$platform" GOARCH="$arch" go build -trimpath \
       -ldflags "-s -w -X main.version=$version" -o "$staging/pagagateway$extension" ./cmd/pagagateway
-    cp README.md LICENSE "$staging/"
+    cp README.md CHANGELOG.md LICENSE "$staging/"
     cp -R examples "$staging/"
     cp -R docs "$staging/"
     if [[ "$platform" == windows ]]; then
