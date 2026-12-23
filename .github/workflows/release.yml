@@ -47,8 +47,6 @@ jobs:
         with:
           go-version: '1.27.3'
           cache: false
-      - run: go vet ./...
-      - run: go test -race ./...
       - run: bash scripts/build-release.sh "$RELEASE_TAG"
       - name: Verify all six release packages
         run: |

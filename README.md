@@ -283,7 +283,9 @@ go test -race ./...
 bash scripts/build-release.sh v0.1.6
 ```
 
-脚本在 `dist/` 下生成六个平台包（Linux/macOS tar.gz、Windows zip）和 SHA-256 校验文件，`CGO_ENABLED=0`，运行无需 Go。CI 在三种系统上测试。
+脚本在 `dist/` 下生成六个平台包（Linux/macOS tar.gz、Windows zip）和 SHA-256 校验文件，`CGO_ENABLED=0`，运行无需 Go。
+
+CI 只在 GitHub Actions 中手动运行。推送 `v*` 标签只触发 Release，构建和核验安装包。也可手动选择已有标签发布。
 
 发布前在 [CHANGELOG.md](CHANGELOG.md) 顶部添加对应版本的二级标题（如 `## 0.1.6`），小节使用三级标题。推送 `v0.1.6` 这样的版本标签后，GitHub Actions 会将该版本的内容用作 Release 说明，并把完整更新记录放入各平台压缩包。
 
