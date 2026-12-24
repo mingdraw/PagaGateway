@@ -290,3 +290,7 @@ PAGAGATEWAY_BIN=/tmp/pagagateway cargo test --lib page_go_relay -- --ignored
 - **发布规范**：GitHub Actions CI 按需手动触发，推送 `v*` 标签自动构建并发布 Release（从 [CHANGELOG.md](CHANGELOG.md) 对应版本的二级标题章节提取发行说明，并将完整更新日志打包入各平台压缩包）。
 
 协议细节参阅 [docs/protocol.md](docs/protocol.md) · 本项目基于 [MIT](LICENSE) 许可证开源。
+
+## 社区
+
+欢迎前往 [LINUX DO](https://linux.do/) 社区分享与交流使用体验，或通过 [GitHub Issues](https://github.com/mingdraw/PagaGateway/issues) 提交缺陷报告与功能建议。
